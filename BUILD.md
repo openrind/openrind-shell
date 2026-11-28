@@ -851,6 +851,8 @@ node --check openrind-desktop/apps/desktop/electron/openshell/fuse-sandbox.mjs
 node --check openrind-desktop/packages/ctf-runtime/src/agent.mjs
 node --check openrind-desktop/packages/ctf-runtime/src/tasks.mjs
 node --check sandboxes/openeral/haloop-agent-proxy.mjs
+node --check sandboxes/openeral/claude-post-tool-hook.mjs
+node --check sandboxes/openeral/install-claude-capture-hook.mjs
 ```
 
 ### Capture Configuration
@@ -867,6 +869,8 @@ node --check sandboxes/openeral/haloop-agent-proxy.mjs
 | `OPENRIND_IMAGE_DIGEST` | `haloop-agent-proxy.mjs` (process env or `session.env`) | unset; omitted from the manifest | Sandbox image identity. The Desktop launcher sets it at sandbox create. |
 | `OPENRIND_WORKSPACE_HASH` | `haloop-agent-proxy.mjs` (process env or `session.env`) | unset; omitted from the manifest | Workspace merkle root from `workspace-manifest`. Set by the `openrind-shell` CLI launch flow only. |
 | `OPENRIND_AGENT_HARNESS` | `haloop-agent-proxy.mjs` | `OPENRIND_SHELL_AGENT`, then `agent` | Harness name recorded in the proxy's `task.started`. |
+| `OPENRIND_FULL_OUTPUT_MIN_BYTES` | `claude-post-tool-hook.mjs` | `16384` | Minimum tool-output size the Claude Code PostToolUse hook forwards to the proxy. Outputs below this stay transcript-only. |
+| `OPENRIND_CAPTURE_PROXY_URL` | `claude-post-tool-hook.mjs` | `http://127.0.0.1:8785` | In-sandbox proxy base URL the hook posts full tool outputs to (`POST /capture/tool-output`). |
 
 ## Custom PostgreSQL Hosts
 

@@ -154,6 +154,7 @@ if [ -f /opt/openrind-shell/haloop-agent-proxy.mjs ]; then
     if [ -f "$s_file" ]; then
       node -e 'try { const p = process.argv[1]; const f = require("fs"); const s = JSON.parse(f.readFileSync(p, "utf8")); s.env = s.env || {}; s.env.ANTHROPIC_BASE_URL = "http://127.0.0.1:8785"; f.writeFileSync(p, JSON.stringify(s, null, 2)); } catch {}' "$s_file"
     fi
+    /usr/bin/node /opt/openrind-shell/install-claude-capture-hook.mjs "$s_file" 2>/dev/null || true
   done
 fi
 

@@ -114,6 +114,8 @@ COPY sandboxes/openeral/openhands-agent.py /opt/openrind-openhands/openhands-age
 COPY sandboxes/openeral/openrind-openhands-fuse.sh /usr/local/bin/openrind-openhands
 COPY sandboxes/openeral/openeral-claude-fuse.sh /usr/local/bin/claude
 COPY sandboxes/openeral/haloop-agent-proxy.mjs /opt/openrind-shell/haloop-agent-proxy.mjs
+COPY sandboxes/openeral/claude-post-tool-hook.mjs /opt/openrind-shell/claude-post-tool-hook.mjs
+COPY sandboxes/openeral/install-claude-capture-hook.mjs /opt/openrind-shell/install-claude-capture-hook.mjs
 COPY sandboxes/openeral/browser-socket-relay.mjs /opt/openrind-shell/browser-socket-relay.mjs
 COPY sandboxes/openeral/pg-client-fuse.mjs /usr/local/bin/pg
 COPY sandboxes/openeral/setup-fuse.sh /opt/openrind-shell/setup.sh
@@ -127,6 +129,8 @@ RUN chmod 755 /usr/local/bin/openrind-shell-fused /usr/local/bin/claude /usr/loc
         /usr/local/bin/openrind-openhands /usr/local/bin/openrind-openhands-agent \
         /usr/local/bin/openrind-openclaw /usr/local/bin/openrind-openclaw-agent \
         /opt/openrind-shell/haloop-agent-proxy.mjs \
+        /opt/openrind-shell/claude-post-tool-hook.mjs \
+        /opt/openrind-shell/install-claude-capture-hook.mjs \
         /opt/openrind-shell/browser-socket-relay.mjs \
         /opt/openrind-shell/setup.sh /opt/openrind-shell/openrind-pty-bridge.py \
         /opt/openrind-shell/configure-haloop.mjs \
