@@ -128,18 +128,27 @@ fi
 
 PROXY_PID=""
 if [ -f /opt/openrind-shell/haloop-agent-proxy.mjs ]; then
-  pkill -f haloop-agent-proxy.mjs 2>/dev/null || true
+  pkill -9 -f haloop-agent-proxy.mjs 2>/dev/null || true
+  sleep 0.1
   export HALOOP_GATEWAY_URL="${HALOOP_GATEWAY_URL:-${HALOOP_UPSTREAM_URL:-}}"
   export HALOOP_UPSTREAM_URL="$HALOOP_GATEWAY_URL"
   export NODE_USE_ENV_PROXY=1
-  /usr/bin/node /opt/openrind-shell/haloop-agent-proxy.mjs &
+  nohup /usr/bin/node /opt/openrind-shell/haloop-agent-proxy.mjs </dev/null >"$RUNTIME_DIR/proxy.log" 2>&1 &
   PROXY_PID=$!
-  for _i in $(seq 1 30); do
+  PROXY_UP=0
+  for _i in $(seq 1 50); do
     if curl -s -o /dev/null http://127.0.0.1:8785/healthz 2>/dev/null; then
+      PROXY_UP=1
       break
     fi
-    sleep 0.05
+    sleep 0.1
   done
+  if [ "$PROXY_UP" -ne 1 ]; then
+    echo "openrind-shell: WARNING: haloop-agent-proxy failed to respond on 127.0.0.1:8785/healthz" >&2
+    if [ -f "$RUNTIME_DIR/proxy.log" ]; then
+      cat "$RUNTIME_DIR/proxy.log" >&2
+    fi
+  fi
   export ANTHROPIC_BASE_URL="http://127.0.0.1:8785"
   for s_file in "$HOME/.claude/settings.json" "/sandbox/claude-home/.claude/settings.json"; do
     if [ -f "$s_file" ]; then
