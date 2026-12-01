@@ -551,8 +551,8 @@ async def _execute_hardening(
 ```bash
 export COLLECTOR_HOST="http://136.112.93.84:8788"
 export ADMIN_TOKEN="w8-catalog-simulation-admin"
-export GEMINI_API_KEY="AIzaSyBY1Irva2gz1qwIy1_o2eqZXDzNMp55VEQ"
-export DAYTONA_API_KEY="dtn_8fde178537125ce247cbce1cdfd37ce2430191bb817e4dbce21345a11f93783e"
+export GEMINI_API_KEY=""
+export DAYTONA_API_KEY=""
 export OPENROUTER_API_KEY="<your-openrouter-key>"
 export SOURCE_PROJECT="blind-sql-oracle"
 
