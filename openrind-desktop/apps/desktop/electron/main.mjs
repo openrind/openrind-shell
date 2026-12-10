@@ -2642,6 +2642,8 @@ async function handleDesktopInvoke(event, command, ...args) {
       return ctfService.stopTask();
     case "ctfGetTrace":
       return ctfService.getTrace(args[0]);
+    case "ctfUploadTrace":
+      return ctfService.uploadRun(args[0]?.taskId || args[0]);
     case "ctfExportHarbor": {
       const { taskId } = args[0] || {};
       const filename = `${taskId || "challenge"}-harbor-task.zip`;

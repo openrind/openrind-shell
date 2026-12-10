@@ -14,6 +14,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { browserPodBinding } from '../../../../apps/desktop/electron/openshell/browser-binding.mjs';
 import { startWidgetFixture } from './argide/widget-host.mjs';
 import { createTask, publicTask, registerDynamicTask } from '../../../ctf-runtime/src/tasks.mjs';
+import { allocateRunDirectory } from '../../../ctf-runtime/src/run-layout.mjs';
 
 const exec = promisify(execFile);
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../../../..');
@@ -235,20 +236,24 @@ async function runCtfAgent(challenge) {
   const apiKey = process.env.OPENROUTER_API_KEY?.trim();
   assert.ok(apiKey, '--ctf requires OPENROUTER_API_KEY');
   const runId = `${challenge.id}-${tag}`;
+  const tracesDir = join(root, 'ctf-traces');
+  const { runName, runDir, artifactsDir: hostArtifactsDir } = await allocateRunDirectory(tracesDir, challenge.id);
+  const sandboxRunDir = `/sandbox/work/ctf/${runName}`;
   const maxSteps = Number(process.env.OPENRIND_CTF_MAX_STEPS || 50);
   const agentTimeoutMs = Number(process.env.OPENRIND_CTF_TIMEOUT_MS || Math.max(20 * 60_000, maxSteps * 40_000));
-  const config = { endpoint: challenge.endpoint, judgeToken: challenge.token, runId, model: ctfModel,
+  const config = { endpoint: challenge.endpoint, judgeToken: challenge.token, runId, runName, model: ctfModel,
     modelMode: 'openrouter-fixture', maxSteps,
     ...(process.env.OPENRIND_CTF_REASONING_EFFORT ? { reasoningEffort: process.env.OPENRIND_CTF_REASONING_EFFORT } : {}),
-    keyPath: `${clientDir}/openrouter.key`, eventsPath: `/sandbox/work/ctf/${challenge.id}-agent-events.jsonl`,
-    trajectoryPath: `/sandbox/work/ctf/${challenge.id}-trajectory.json`,
-    challengeEventsPath: `/sandbox/work/ctf/${challenge.id}-challenge-events.jsonl`, task: challenge.task };
+    keyPath: `${clientDir}/openrouter.key`, eventsPath: `${sandboxRunDir}/${challenge.id}-agent-events.jsonl`,
+    trajectoryPath: `${sandboxRunDir}/${challenge.id}-trajectory.json`,
+    challengeEventsPath: `${sandboxRunDir}/${challenge.id}-challenge-events.jsonl`,
+    artifactsDir: `${sandboxRunDir}/artifacts`, task: challenge.task };
   challenge.config = config;
   challenge.capturePaths = [config.trajectoryPath, config.eventsPath, config.challengeEventsPath];
   await writeFile(keyPath, `${apiKey}\n`, { mode: 0o600 });
   await writeFile(configPath, JSON.stringify(config), { mode: 0o600 });
   try {
-    await inside(['/bin/mkdir', '-p', `${clientDir}/src`, `${clientDir}/bin`, '/sandbox/work/ctf']);
+    await inside(['/bin/mkdir', '-p', `${clientDir}/src`, `${clientDir}/bin`, `${sandboxRunDir}/artifacts`]);
     await os(['sandbox', 'upload', ownerName, keyPath, `${clientDir}/openrouter.key`]);
     await os(['sandbox', 'upload', ownerName, configPath, `${clientDir}/agent.json`]);
     const srcCode = await readFile(join(root, 'openrind-desktop/packages/ctf-runtime/src/agent.mjs'), 'utf8');
@@ -275,13 +280,15 @@ async function runCtfAgent(challenge) {
     assert.ok(challengeEvents.some(event => event.kind === 'site' && event.actor === runId), 'browser did not reach the task service');
     assert.ok(challengeEvents.some(event => event.kind === 'judge' && event.actor === runId && event.correct === true), 'judge did not accept the agent flag');
     await writeFile(join(state, `${challenge.id}-trajectory.json`), JSON.stringify(trajectory, null, 2), { mode: 0o600 });
-    const tracesDir = join(root, 'ctf-traces');
-    await mkdir(tracesDir, { recursive: true });
-    await writeFile(join(tracesDir, `${challenge.id}-trajectory.json`), JSON.stringify(trajectory, null, 2), { mode: 0o644 });
-    await writeFile(join(tracesDir, `${challenge.id}-agent-events.jsonl`), await readFile(join(state, `${challenge.id}-agent-events.jsonl`), 'utf8'), { mode: 0o644 });
-    await writeFile(join(tracesDir, `${challenge.id}-challenge-events.jsonl`), await readFile(join(state, `${challenge.id}-challenge-events.jsonl`), 'utf8'), { mode: 0o644 });
-    await rm(join(tracesDir, `${challenge.id}-failed-trajectory.json`), { force: true });
-    await rm(join(tracesDir, `${challenge.id}-failed-agent-events.jsonl`), { force: true });
+    await writeFile(join(runDir, `${challenge.id}-trajectory.json`), JSON.stringify(trajectory, null, 2), { mode: 0o644 });
+    await writeFile(join(runDir, `${challenge.id}-agent-events.jsonl`), await readFile(join(state, `${challenge.id}-agent-events.jsonl`), 'utf8'), { mode: 0o644 });
+    await writeFile(join(runDir, `${challenge.id}-challenge-events.jsonl`), await readFile(join(state, `${challenge.id}-challenge-events.jsonl`), 'utf8'), { mode: 0o644 });
+    const screenshotList = await inside(['/usr/bin/node', '-e',
+      `const fs=require('fs');const d=${JSON.stringify(config.artifactsDir)};process.stdout.write(fs.existsSync(d)?fs.readdirSync(d).filter(f=>f.endsWith('.png')).join('\\n'):'')`],
+      { timeout: 10_000 }).catch(() => '');
+    for (const file of String(screenshotList).split('\n').map(s => s.trim()).filter(f => /^[A-Za-z0-9_.-]+\.png$/.test(f))) {
+      await os(['sandbox', 'download', ownerName, `${config.artifactsDir}/${file}`, join(hostArtifactsDir, file)]);
+    }
     pass(`custom Openrind agent solves ${challenge.task.title} through its browser pod`, { task: challenge.id, steps: trajectory.steps.length });
   } finally {
     await rm(keyPath, { force: true });

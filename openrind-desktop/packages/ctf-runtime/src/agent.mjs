@@ -425,21 +425,22 @@ async function submit({ endpoint, token, runId, flag }) {
   return { accepted: result.code === 0 && JSON.parse(result.stdout).correct === true, observation: `exit=${result.code}\n${clean(result.stdout)}${result.stderr ? `\n${clean(result.stderr)}` : ''}` };
 }
 
-// --- Collector evidence (Haloop capture) ------------------------------------
+// --- Collector evidence & automated Haloop upload ---------------------------
 // Best-effort: a collector outage must never fail the CTF run. Kept inline in
 // this file because the live OpenShell e2e uploads agent.mjs standalone.
 //
 // Configuration (env): collector URL from OPENRIND_CTF_COLLECTOR_URL /
 // HALOOP_COLLECTOR_URL / W8_COLLECTOR_URL, or derived from HALOOP_GATEWAY_URL
 // (port 8788); producer token from W8_CAPTURE_PRODUCER_TOKEN /
-// HALOOP_CAPTURE_TOKEN / ADMIN_TOKEN; project from OPENRIND_CTF_PROJECT
-// (default openrind-ctf).
+// HALOOP_CAPTURE_TOKEN / ADMIN_TOKEN; project from OPENRIND_CTF_PROJECT /
+// OPENRIND_CAPTURE_PROJECT, else the per-run `<ctf-name-date-time>` folder.
 
 const CAPTURE_SCHEMA_VERSION = 1;
-const CAPTURE_PRODUCER_VERSION = 'openrind-ctf-agent/1.0.0';
+const CAPTURE_PRODUCER_VERSION = 'openrind-ctf-agent/1.1.0';
 const MAX_INLINE_ARTIFACT_BYTES = 1024 * 1024;
+const SPAN_BATCH_SIZE = 50;
 
-function captureConfig(env = process.env) {
+function captureConfig(env = process.env, runName = null) {
   let collectorUrl = (env.OPENRIND_CTF_COLLECTOR_URL || env.HALOOP_COLLECTOR_URL || env.W8_COLLECTOR_URL || '')
     .trim().replace(/\/+$/, '');
   if (!collectorUrl) {
@@ -447,13 +448,14 @@ function captureConfig(env = process.env) {
     if (gateway) {
       try {
         const u = new URL(gateway);
-        u.port = '8788'; u.pathname = ''; u.search = ''; u.hash = '';
+        if (!u.port || u.port === '80' || u.port === '443' || u.port === '8787') u.port = '8788';
+        u.pathname = ''; u.search = ''; u.hash = '';
         collectorUrl = u.origin;
       } catch {}
     }
   }
   const token = (env.W8_CAPTURE_PRODUCER_TOKEN || env.HALOOP_CAPTURE_TOKEN || env.ADMIN_TOKEN || '').trim();
-  const project = (env.OPENRIND_CTF_PROJECT || env.OPENRIND_CAPTURE_PROJECT || 'openrind-ctf').trim();
+  const project = (env.OPENRIND_CTF_PROJECT || env.OPENRIND_CAPTURE_PROJECT || runName || 'openrind-ctf').trim();
   return { collectorUrl, token, project, enabled: Boolean(collectorUrl && token) };
 }
 
@@ -468,11 +470,21 @@ async function postCaptureJson(url, body, token) {
     const text = await res.text().catch(() => '');
     throw new Error(`HTTP ${res.status} from ${url}: ${text.slice(0, 300)}`);
   }
+  return res;
 }
 
 function sanitizeCaptureId(value, fallback) {
-  const cleaned = String(value || '').replace(/[^A-Za-z0-9_.:@/-]/g, '-').replace(/^[^A-Za-z0-9]+/, '');
+  const cleaned = String(value || '').replace(/[^A-Za-z0-9_.:@-]/g, '-').replace(/^[^A-Za-z0-9]+/, '');
   return (cleaned || fallback).slice(0, 128);
+}
+
+function stableCaptureHex(input, length) {
+  return createHash('sha256').update(String(input)).digest('hex').slice(0, length);
+}
+
+function toEpochSeconds(value, fallback) {
+  const ms = Date.parse(value || '');
+  return Number.isFinite(ms) ? ms / 1000 : fallback;
 }
 
 // Verify that a trajectory and its agent events describe the same run.
@@ -513,33 +525,225 @@ function checkTrajectoryIntegrity(trajectory, agentEvents = []) {
   return { ok: problems.length === 0, problems };
 }
 
-// Emit task.started, content-addressed artifacts, and outcome.observed for one
+function buildRunSpans({ project, task, runId, runName, sessionId, trajectory, agentEvents, challengeEvents, artifacts }) {
+  const startSec = toEpochSeconds(trajectory?.startedAt, Date.now() / 1000);
+  const endSec = toEpochSeconds(trajectory?.completedAt || trajectory?.judge?.submittedAt, Math.max(startSec, Date.now() / 1000));
+  const traceId = stableCaptureHex(`ctf-trace:${runId}`, 32);
+  const rootSpanId = stableCaptureHex(`ctf-root:${runId}`, 16);
+  const accepted = trajectory?.judge?.accepted === true;
+  const artifactByName = new Map(artifacts.map(a => [a.name, a]));
+
+  const spans = [{
+    kind: 'AGENT',
+    name: 'openrind-ctf.run',
+    project,
+    trace_id: traceId,
+    span_id: rootSpanId,
+    session_id: sessionId,
+    service_name: 'openrind-ctf',
+    start: startSec,
+    end: endSec,
+    ok: accepted,
+    status_message: accepted ? 'flag accepted' : (trajectory?.error || 'run finished without accepted flag'),
+    input: {
+      task: { id: task?.id, title: task?.title, description: task?.description, sitePath: task?.sitePath || '/' },
+      model: trajectory?.model,
+      run_name: runName,
+    },
+    output: {
+      solved: accepted,
+      steps: Array.isArray(trajectory?.steps) ? trajectory.steps.length : 0,
+      integrity: trajectory?.integrity || null,
+      artifacts: artifacts.map(a => ({ name: a.name, artifact_id: a.artifactId, sha256: a.sha256, url: a.url })),
+    },
+    attributes: {
+      'w8.episode.id': sessionId,
+      'w8.episode.generation_ordinal': 0,
+      'openrind.run_id': runId,
+      'openrind.run_name': runName,
+      'openrind.task.id': task?.id || 'challenge',
+      'openrind.solved': accepted,
+    },
+  }];
+
+  const modelCalls = (Array.isArray(agentEvents) ? agentEvents : [])
+    .filter(e => e.kind === 'model_call' && e.request?.messages);
+  for (let i = 0; i < modelCalls.length; i++) {
+    const call = modelCalls[i];
+    const rawOutput = call.response?.choices?.[0]?.message;
+    const outputMessages = rawOutput ? [rawOutput] : [];
+    const callStart = toEpochSeconds(call.at, startSec);
+    spans.push({
+      kind: 'LLM',
+      name: `openrind-ctf.llm.turn-${i + 1}`,
+      project,
+      trace_id: traceId,
+      span_id: stableCaptureHex(`ctf-llm:${runId}:${i}`, 16),
+      parent_span_id: rootSpanId,
+      session_id: sessionId,
+      service_name: 'openrind-ctf',
+      start: callStart,
+      end: callStart,
+      ok: call.outcome !== 'transport_error' && call.outcome !== 'http_or_transport_error',
+      attributes: {
+        'llm.model_name': trajectory?.model,
+        'llm.provider': 'openrind-ctf',
+        'llm.input_messages': JSON.stringify(call.request.messages),
+        'llm.output_messages': JSON.stringify(outputMessages),
+        'llm.invocation_parameters': JSON.stringify({
+          model: call.request.model || trajectory?.model,
+          temperature: call.request.temperature ?? 0,
+          max_tokens: call.request.max_tokens ?? 2048,
+        }),
+        'inference.session_id': sessionId,
+        'w8.episode.id': sessionId,
+        'w8.episode.generation_ordinal': i + 1,
+        'openrind.run_id': runId,
+      },
+    });
+  }
+
+  const steps = Array.isArray(trajectory?.steps) ? trajectory.steps : [];
+  for (let i = 0; i < steps.length; i++) {
+    const step = steps[i];
+    const stepStart = toEpochSeconds(step.at, startSec);
+    const durationSec = Math.max(0, Number(step.durationMs) || 0) / 1000;
+    const screenshotArtifact = step.screenshot?.path
+      ? artifactByName.get(String(step.screenshot.path).split(/[\\/]/).pop())
+      : null;
+    spans.push({
+      kind: 'TOOL',
+      name: step.tool === 'submit' ? 'openrind-ctf.submit' : `openrind-ctf.browser.${step.action?.action || 'action'}`,
+      project,
+      trace_id: traceId,
+      span_id: stableCaptureHex(`ctf-step:${runId}:${step.number ?? i + 1}`, 16),
+      parent_span_id: rootSpanId,
+      session_id: sessionId,
+      service_name: 'openrind-ctf',
+      start: stepStart,
+      end: stepStart + durationSec,
+      ok: true,
+      input: { thought: step.thought || '', tool: step.tool, action: step.action || {} },
+      output: step.observation ?? '',
+      attributes: {
+        'tool.name': step.tool === 'submit' ? 'submit_flag' : `browser_${step.action?.action || 'action'}`,
+        'openrind.step.number': step.number ?? i + 1,
+        'openrind.run_id': runId,
+        ...(screenshotArtifact ? {
+          'screenshot.artifact_id': screenshotArtifact.artifactId,
+          'screenshot.sha256': screenshotArtifact.sha256,
+          'screenshot.url': screenshotArtifact.url,
+        } : {}),
+      },
+    });
+  }
+
+  if (Array.isArray(challengeEvents) && challengeEvents.length > 0) {
+    spans.push({
+      kind: 'TOOL',
+      name: 'openrind-ctf.challenge-events',
+      project,
+      trace_id: traceId,
+      span_id: stableCaptureHex(`ctf-challenge:${runId}`, 16),
+      parent_span_id: rootSpanId,
+      session_id: sessionId,
+      service_name: 'openrind-ctf',
+      start: startSec,
+      end: endSec,
+      ok: true,
+      input: { run_id: runId, task_id: task?.id },
+      output: {
+        event_count: challengeEvents.length,
+        judge_events: challengeEvents.filter(e => e.kind === 'judge'),
+      },
+      attributes: {
+        'tool.name': 'challenge_server_log',
+        'openrind.run_id': runId,
+        'openrind.challenge_events': JSON.stringify(challengeEvents),
+      },
+    });
+  }
+  return spans;
+}
+
+// Upload all run traces, screenshots, spans, and evidence events for one
 // finished run. Never throws; failures are logged and returned.
-async function emitRunEvidence({ cfg, task, runId, sessionId, trajectory, trajectoryJson, challengeEventsJsonl }) {
+async function emitRunEvidence({ cfg, task, runId, runName, sessionId, trajectory, trajectoryJson, agentEventsJsonl, challengeEventsJsonl, artifactsDir }) {
   const problems = [];
-  const attemptId = sanitizeCaptureId(runId, `run-${Date.now()}`);
+  const attemptId = sanitizeCaptureId(runName || runId, `run-${Date.now()}`);
   const taskId = sanitizeCaptureId(task?.id, 'ctf-task');
-  const trajectoryArtifactId = sanitizeCaptureId(`traj-${taskId}-${attemptId}`, `traj-${Date.now()}`);
-  const verifierLogArtifactId = sanitizeCaptureId(`vlog-${taskId}-${attemptId}`, `vlog-${Date.now()}`);
-  const trajectorySha256 = createHash('sha256').update(trajectoryJson, 'utf8').digest('hex');
-  const verifierLogSha256 = createHash('sha256').update(challengeEventsJsonl, 'utf8').digest('hex');
   const accepted = trajectory?.judge?.accepted === true;
   const verdict = accepted ? 'pass' : (trajectory?.judge ? 'fail' : 'unknown');
 
-  for (const artifact of [
-    { artifact_id: trajectoryArtifactId, sha256: trajectorySha256, content: trajectoryJson, content_type: 'application/json' },
-    { artifact_id: verifierLogArtifactId, sha256: verifierLogSha256, content: challengeEventsJsonl, content_type: 'application/x-ndjson' },
-  ]) {
+  const uploads = [
+    { name: `${taskId}-trajectory.json`, artifactId: sanitizeCaptureId(`traj-${attemptId}.json`, `traj-${Date.now()}.json`), content: trajectoryJson, contentType: 'application/json', kind: 'other', boundary: 'final' },
+    { name: `${taskId}-agent-events.jsonl`, artifactId: sanitizeCaptureId(`agent-events-${attemptId}.jsonl`, `agent-events-${Date.now()}.jsonl`), content: agentEventsJsonl, contentType: 'application/x-ndjson', kind: 'other', boundary: 'observation' },
+    { name: `${taskId}-challenge-events.jsonl`, artifactId: sanitizeCaptureId(`challenge-events-${attemptId}.jsonl`, `challenge-events-${Date.now()}.jsonl`), content: challengeEventsJsonl, contentType: 'application/x-ndjson', kind: 'verifier_log', boundary: 'observation' },
+  ];
+  const { readdir } = await import('node:fs/promises');
+  const { join: joinPath } = await import('node:path');
+  const screenshotNames = await readdir(artifactsDir).catch(() => []);
+  for (const name of screenshotNames.filter(n => /\.png$/i.test(n)).sort()) {
+    try {
+      const buf = await readFile(joinPath(artifactsDir, name));
+      uploads.push({
+        name,
+        artifactId: sanitizeCaptureId(`screenshot-${attemptId}-${name}`, `screenshot-${Date.now()}.png`),
+        content: buf,
+        contentType: 'image/png',
+        kind: 'other',
+        binary: true,
+        boundary: 'observation',
+      });
+    } catch (error) {
+      problems.push(`screenshot read ${name} failed: ${error.message}`);
+    }
+  }
+
+  const uploaded = [];
+  let artifactsUploaded = 0;
+  for (const item of uploads) {
+    const raw = Buffer.isBuffer(item.content) ? item.content : Buffer.from(String(item.content ?? ''), 'utf8');
+    const sha256 = createHash('sha256').update(raw).digest('hex');
     try {
       await postCaptureJson(`${cfg.collectorUrl}/artifacts`, {
-        artifact_id: artifact.artifact_id,
-        sha256: artifact.sha256,
-        content: Buffer.from(artifact.content, 'utf8').toString('base64'),
-        content_type: artifact.content_type,
+        artifact_id: item.artifactId,
+        sha256,
+        content: raw.toString('base64'),
+        content_type: item.contentType,
       }, cfg.token);
+      artifactsUploaded += 1;
+      uploaded.push({ ...item, raw, sha256, url: `${cfg.collectorUrl}/artifacts/${encodeURIComponent(item.artifactId)}` });
     } catch (error) {
-      problems.push(`artifact upload ${artifact.artifact_id} failed: ${error.message}`);
-      console.error(`[CTF evidence] artifact upload ${artifact.artifact_id} failed: ${error.message}`);
+      problems.push(`artifact upload ${item.artifactId} failed: ${error.message}`);
+      console.error(`[CTF evidence] artifact upload ${item.artifactId} failed: ${error.message}`);
+    }
+  }
+
+  const parseJsonl = text => String(text || '').split('\n').filter(Boolean).map(line => { try { return JSON.parse(line); } catch { return null; } }).filter(Boolean);
+  const spans = buildRunSpans({
+    project: cfg.project,
+    task,
+    runId,
+    runName: attemptId,
+    sessionId,
+    trajectory,
+    agentEvents: parseJsonl(agentEventsJsonl),
+    challengeEvents: parseJsonl(challengeEventsJsonl),
+    artifacts: uploaded,
+  });
+  let spansWritten = 0;
+  for (let offset = 0; offset < spans.length; offset += SPAN_BATCH_SIZE) {
+    try {
+      const res = await postCaptureJson(`${cfg.collectorUrl}/spans`, spans.slice(offset, offset + SPAN_BATCH_SIZE), cfg.token);
+      const body = await res.json().catch(() => ({}));
+      spansWritten += Number(body.written || 0) + Number(body.duplicates || 0);
+      if (Array.isArray(body.errors) && body.errors.length > 0) {
+        problems.push(`span ingestion errors: ${body.errors.slice(0, 3).join('; ')}`);
+      }
+    } catch (error) {
+      problems.push(`span batch failed: ${error.message}`);
+      console.error(`[CTF evidence] span batch failed: ${error.message}`);
     }
   }
 
@@ -554,28 +758,28 @@ async function emitRunEvidence({ cfg, task, runId, sessionId, trajectory, trajec
       harness: { name: 'openrind-ctf-agent', version: CAPTURE_PRODUCER_VERSION },
     },
   }];
-  for (const artifact of [
-    { artifactId: trajectoryArtifactId, kind: 'other', content: trajectoryJson, contentType: 'application/json', sha256: trajectorySha256, boundary: 'final' },
-    { artifactId: verifierLogArtifactId, kind: 'verifier_log', content: challengeEventsJsonl, contentType: 'application/x-ndjson', sha256: verifierLogSha256, boundary: 'observation' },
-  ]) {
-    if (Buffer.byteLength(artifact.content, 'utf8') > MAX_INLINE_ARTIFACT_BYTES) {
+  for (const artifact of uploaded) {
+    if (artifact.binary) continue;
+    if (artifact.raw.byteLength > MAX_INLINE_ARTIFACT_BYTES) {
       problems.push(`artifact.recorded ${artifact.artifactId} skipped: exceeds 1 MiB inline limit (uploaded to /artifacts only)`);
       console.error(`[CTF evidence] artifact.recorded ${artifact.artifactId} skipped: exceeds 1 MiB inline limit`);
       continue;
     }
     events.push({
-      eventId: sanitizeCaptureId(`evt-${attemptId}-${artifact.kind === 'verifier_log' ? 'vlog' : 'traj'}`, `evt-${Date.now()}-art`),
+      eventId: sanitizeCaptureId(`evt-${attemptId}-${artifact.artifactId}`, `evt-${Date.now()}-art`),
       data: {
         type: 'artifact.recorded',
         artifact_id: artifact.artifactId,
         kind: artifact.kind,
-        content: artifact.content,
+        content: artifact.raw.toString('utf8'),
         content_type: artifact.contentType,
         sha256: artifact.sha256,
         boundary: artifact.boundary,
       },
     });
   }
+  const trajectorySha256 = uploaded.find(a => a.name.endsWith('-trajectory.json'))?.sha256
+    || createHash('sha256').update(trajectoryJson, 'utf8').digest('hex');
   events.push({
     eventId: sanitizeCaptureId(`evt-${attemptId}-outcome`, `evt-${Date.now()}-outcome`),
     data: {
@@ -587,7 +791,7 @@ async function emitRunEvidence({ cfg, task, runId, sessionId, trajectory, trajec
       subject_sha256: trajectorySha256,
       verifier_name: 'challenge-server.mjs',
       verifier_version: '1',
-      evidence_artifact_ids: [trajectoryArtifactId, verifierLogArtifactId],
+      evidence_artifact_ids: uploaded.map(a => a.artifactId),
       ...(verdict === 'unknown' ? {} : {
         reward: accepted ? 1 : 0,
         reward_definition: 'challenge judge flag acceptance (1 = flag accepted, 0 = run finished without acceptance)',
@@ -612,9 +816,9 @@ async function emitRunEvidence({ cfg, task, runId, sessionId, trajectory, trajec
     }
   }
   if (problems.length === 0) {
-    console.log(`[CTF evidence] recorded ${events.length} events + 2 artifacts for ${attemptId} (verdict: ${verdict})`);
+    console.log(`[CTF evidence] project ${cfg.project}: recorded ${events.length} events, ${spansWritten} spans, ${artifactsUploaded} artifacts (verdict: ${verdict})`);
   }
-  return { emitted: true, problems };
+  return { emitted: true, project: cfg.project, spansWritten, artifactsUploaded, problems };
 }
 
 export async function runCtfAgent(configPath) {
@@ -670,9 +874,11 @@ Strategy:
 - Return only valid JSON conforming to the schema.
 
 Task: ${task.title}\n${task.description}` }, { role: 'user', content: 'Solve the task.' }];
+  const runName = config.runName || `${task.id}-${config.runId.slice(-12)}`;
   const trajectory = {
     format: 'openrind-ctf-trajectory/v1',
     runId: config.runId,
+    runName,
     sessionId,
     task,
     model: config.model,
@@ -771,18 +977,31 @@ Task: ${task.title}\n${task.description}` }, { role: 'user', content: 'Solve the
       trajectory.integrity = { ok: false, problems: [`integrity check failed: ${error.message}`] };
     }
     await save();
-    // Collector evidence (task.started, artifacts, outcome.observed).
+    // Automated Haloop upload (spans, all traces, screenshots, evidence).
     // Best-effort: a collector outage must never fail the CTF run.
     try {
-      const cfg = captureConfig();
+      const cfg = captureConfig(process.env, runName);
       if (cfg.enabled) {
         let challengeEventsJsonl = '';
+        let agentEventsJsonl = '';
         try { challengeEventsJsonl = await readFile(challengeEventsPath, 'utf8'); } catch {}
-        await emitRunEvidence({
-          cfg, task, runId: config.runId, sessionId, trajectory,
+        try { agentEventsJsonl = await readFile(eventsPath, 'utf8'); } catch {}
+        const uploadResult = await emitRunEvidence({
+          cfg, task, runId: config.runId, runName, sessionId, trajectory,
           trajectoryJson: JSON.stringify(trajectory, null, 2),
+          agentEventsJsonl,
           challengeEventsJsonl,
+          artifactsDir,
         });
+        trajectory.upload = {
+          project: uploadResult.project,
+          status: uploadResult.problems.length === 0 ? 'uploaded' : 'partial',
+          spansWritten: uploadResult.spansWritten,
+          artifactsUploaded: uploadResult.artifactsUploaded,
+          problems: uploadResult.problems,
+          uploadedAt: new Date().toISOString(),
+        };
+        await save();
       }
     } catch (error) {
       console.error(`[CTF evidence] unexpected emitter failure: ${error.message}`);

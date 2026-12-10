@@ -526,6 +526,70 @@ export function createHaloopAgentProxy(options = {}) {
     let chunks = [];
     req.on('data', c => chunks.push(c));
     req.on('end', () => {
+      // In-sandbox hook ingress: full-fidelity tool outputs that the agent
+      // harness truncated before they reached the LLM transcript. Forwarded to
+      // the collector with the producer token; works even when the LLM
+      // gateway itself is not configured.
+      if (req.url === '/capture/tool-output' && req.method === 'POST') {
+        (async () => {
+          try {
+            const rawBody = Buffer.concat(chunks);
+            if (rawBody.length > 16 * 1024 * 1024) {
+              res.writeHead(413, { 'content-type': 'application/json' });
+              res.end(JSON.stringify({ error: 'tool output exceeds 16 MiB' }));
+              return;
+            }
+            let payload;
+            try { payload = JSON.parse(rawBody.toString('utf8')); } catch {}
+            const toolCallId = String(payload?.tool_call_id || payload?.tool_use_id || '').slice(0, 256);
+            const toolName = String(payload?.tool_name || 'unknown').slice(0, 256);
+            let output = payload?.output;
+            if (output && typeof output === 'object') output = JSON.stringify(output);
+            if (!toolCallId || typeof output !== 'string' || !output) {
+              res.writeHead(422, { 'content-type': 'application/json' });
+              res.end(JSON.stringify({ error: 'tool_call_id and output are required' }));
+              return;
+            }
+            const cfg = captureConfig();
+            if (!cfg.enabled) {
+              res.writeHead(202, { 'content-type': 'application/json' });
+              res.end(JSON.stringify({ ok: false, enabled: false }));
+              return;
+            }
+            const upstream = await fetch(`${cfg.collectorUrl}/internal/capture/tool-output`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json', authorization: `Bearer ${cfg.token}` },
+              body: JSON.stringify({
+                project: cfg.project,
+                session_id: proxySessionId,
+                tool_call_id: toolCallId,
+                tool_name: toolName,
+                output,
+                truncated: Boolean(payload?.truncated),
+                content_type: typeof payload?.content_type === 'string' ? payload.content_type.slice(0, 128) : 'text/plain',
+              }),
+              signal: AbortSignal.timeout(10000),
+            });
+            if (!upstream.ok) {
+              const text = await upstream.text().catch(() => '');
+              res.writeHead(502, { 'content-type': 'application/json' });
+              res.end(JSON.stringify({ error: `collector HTTP ${upstream.status}: ${text.slice(0, 200)}` }));
+              return;
+            }
+            const meta = await upstream.json().catch(() => ({}));
+            res.writeHead(201, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, artifact_url: meta.artifact_url, sha256: meta.sha256, size: meta.size }));
+          } catch (err) {
+            if (!res.headersSent) {
+              res.writeHead(502, { 'content-type': 'application/json' });
+              res.end(JSON.stringify({ error: String(err?.message || err) }));
+            } else {
+              res.end();
+            }
+          }
+        })();
+        return;
+      }
       const runtimeEnv = readRuntimeEnv();
       const envIdentity = environmentIdentity(runtimeEnv);
       const identityMetadata = {
@@ -1535,30 +1599,49 @@ export function createHaloopAgentProxy(options = {}) {
     });
   });
 
-  server.on('error', err => {
-    if (err.code === 'EADDRINUSE') {
-      process.exit(0);
-    }
-  });
-
-  // Embedders (and the main-module entry below) drive the session lifecycle
-  // through this handle; request handlers only collect request ids.
   server.haloopCapture = { emitSessionStarted, emitSessionClosed, recordRequestId };
 
   return server;
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+const isMainModule = Boolean(
+  process.argv[1] &&
+  (fileURLToPath(import.meta.url) === process.argv[1] ||
+   process.argv[1].endsWith('haloop-agent-proxy.mjs'))
+);
+
+if (isMainModule) {
   const server = createHaloopAgentProxy();
-  server.listen(8785, '127.0.0.1', () => {
-    void server.haloopCapture.emitSessionStarted();
+  let bindRetries = 0;
+  function startListen() {
+    server.listen(8785, '127.0.0.1', () => {
+      console.error('[haloop-proxy] ready on http://127.0.0.1:8785');
+      void server.haloopCapture?.emitSessionStarted?.();
+    });
+  }
+
+  server.on('error', err => {
+    if (err.code === 'EADDRINUSE') {
+      bindRetries++;
+      if (bindRetries <= 30) {
+        setTimeout(startListen, 100);
+        return;
+      }
+      console.error('[haloop-proxy] EADDRINUSE: port 8785 remained in use after 3s');
+      process.exit(1);
+    }
+    console.error('[haloop-proxy] server error:', err);
   });
+
+  startListen();
+
   let shuttingDown = false;
   const shutdown = (reason) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    const forceExit = setTimeout(() => process.exit(0), 4000);
-    Promise.resolve(server.haloopCapture.emitSessionClosed(reason))
+    try { server.close(); } catch {}
+    const forceExit = setTimeout(() => process.exit(0), 1000);
+    Promise.resolve(server.haloopCapture?.emitSessionClosed?.(reason))
       .catch(() => {})
       .finally(() => {
         clearTimeout(forceExit);

@@ -54,3 +54,13 @@ ctf-traces/
 
 # Sandboxes
 sandboxes/ctf-challenge
+
+# Sensitive analysis, evaluation logs, and planning documents with credentials
+OVERNIGHT-ANALYSIS.md
+OVERNIGHT-ANALYSIS*.md
+*overnight*
+TASKGEN_DIFFICULTY_PIPELINE_PLAN.md
+TASKGEN*.md
+*taskgen*
+TOOLS_IMPROVEMENT_BRIEF.md
+*tools_improvement*
