@@ -9,6 +9,7 @@ import {
   Loader2,
   Play,
   Square,
+  UploadCloud,
   X,
 } from "lucide-react";
 
@@ -183,6 +184,15 @@ export function CtfSurface(props: CtfSurfaceProps) {
       }
       if (res?.trajectory) {
         setRawTrajectory(res.trajectory);
+        const runLabel = res.trajectory.runName || res.trajectory.runId;
+        const upload = res.trajectory.upload;
+        if (upload?.status === "uploaded") {
+          setHarborNotice(`Saved run ${runLabel} and uploaded ${upload.spansWritten} spans + ${upload.artifactsUploaded} artifacts to Haloop project ${upload.project}.`);
+        } else if (upload?.status === "partial" || upload?.status === "failed") {
+          setHarborNotice(`Saved run ${runLabel} locally. Haloop upload ${upload.status}; use Export → Upload to Haloop to retry.`);
+        } else if (runLabel) {
+          setHarborNotice(`Saved run ${runLabel} locally under ctf-traces/${runLabel}.`);
+        }
       }
       props.onRefreshTasks?.();
     });
@@ -271,6 +281,28 @@ export function CtfSurface(props: CtfSurfaceProps) {
       }
     } catch (err: any) {
       alert(`TracePack export failed: ${err?.message || String(err)}`);
+    } finally {
+      setExportBusy(false);
+    }
+  };
+
+  const handleUploadToHaloop = async () => {
+    if (!task) return;
+    setExportDropdownOpen(false);
+    setExportBusy(true);
+    setHarborNotice(null);
+    try {
+      const invoke = (window as any).__OPENRIND_DESKTOP_ELECTRON__?.invokeDesktop;
+      if (!invoke) throw new Error("Desktop bridge unavailable");
+      const receipt = await invoke("ctfUploadTrace", { taskId: task.id });
+      setRawTrajectory((prev: any) => (prev ? { ...prev, upload: receipt } : prev));
+      setHarborNotice(
+        receipt.problems?.length
+          ? `Uploaded to Haloop project ${receipt.project} with ${receipt.problems.length} warning(s).`
+          : `Uploaded ${receipt.spansWritten} spans + ${receipt.artifactsUploaded} artifacts to Haloop project ${receipt.project}.`
+      );
+    } catch (err: any) {
+      alert(`Haloop upload failed: ${err?.message || String(err)}`);
     } finally {
       setExportBusy(false);
     }
@@ -391,7 +423,11 @@ export function CtfSurface(props: CtfSurfaceProps) {
             </button>
 
             {exportDropdownOpen ? (
-              <div className="absolute right-0 top-full mt-1.5 w-64 rounded-[16px] border border-dls-border bg-dls-surface p-1.5 shadow-[var(--dls-shell-shadow)] z-50 text-[12px] animate-in fade-in zoom-in-95 duration-100">
+              <div className="absolute right-0 top-full mt-1.5 w-72 rounded-[16px] border border-dls-border bg-dls-surface p-1.5 shadow-[var(--dls-shell-shadow)] z-50 text-[12px] animate-in fade-in zoom-in-95 duration-100">
+                <div className="px-2.5 py-1.5 text-[11px] text-dls-secondary border-b border-dls-border/60 mb-1">
+                  Latest run: <span className="font-mono text-dls-text">{rawTrajectory?.runName || rawTrajectory?.runId || "none recorded"}</span>
+                </div>
+
                 <button
                   type="button"
                   onClick={handleExportTracePack}
@@ -410,18 +446,44 @@ export function CtfSurface(props: CtfSurfaceProps) {
 
                 <button
                   type="button"
+                  disabled={!isSolved}
                   onClick={() => {
                     setExportDropdownOpen(false);
                     void handleExportHarbor();
                   }}
-                  className="w-full flex items-start gap-2.5 rounded-[10px] p-2 text-left hover:bg-dls-hover transition-colors text-dls-text"
+                  className="w-full flex items-start gap-2.5 rounded-[10px] p-2 text-left hover:bg-dls-hover transition-colors text-dls-text disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent"
                 >
                   <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-dls-border bg-dls-hover text-emerald-11">
                     <Anchor size={14} />
                   </div>
                   <div>
                     <div className="font-medium text-dls-text">Harbor Task (.zip)</div>
-                    <div className="text-[11px] text-dls-secondary leading-tight mt-0.5">Benchmark evaluation task package</div>
+                    <div className="text-[11px] text-dls-secondary leading-tight mt-0.5">
+                      {isSolved
+                        ? "Benchmark evaluation task package"
+                        : "Requires a judge-verified solved run before exporting a benchmark"}
+                    </div>
+                  </div>
+                </button>
+
+                <div className="my-1 border-t border-dls-border/60" />
+
+                <button
+                  type="button"
+                  disabled={!rawTrajectory}
+                  onClick={() => void handleUploadToHaloop()}
+                  className="w-full flex items-start gap-2.5 rounded-[10px] p-2 text-left hover:bg-dls-hover transition-colors text-dls-text disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent"
+                >
+                  <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-dls-border bg-dls-hover text-sky-11">
+                    <UploadCloud size={14} />
+                  </div>
+                  <div>
+                    <div className="font-medium text-dls-text">Upload to Haloop</div>
+                    <div className="text-[11px] text-dls-secondary leading-tight mt-0.5">
+                      {rawTrajectory?.upload?.status === "uploaded"
+                        ? `Uploaded to project ${rawTrajectory.upload.project} (click to re-upload)`
+                        : "Push traces, spans, and screenshots to w8-haloop"}
+                    </div>
                   </div>
                 </button>
               </div>
@@ -582,11 +644,12 @@ export function CtfSurface(props: CtfSurfaceProps) {
               <button
                 type="button"
                 onClick={handleExportHarbor}
-                disabled={harborBusy}
-                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-dls-border bg-dls-hover px-3 text-[12px] font-medium text-gray-12 hover:bg-gray-3 transition-colors"
+                disabled={harborBusy || !isSolved}
+                title={isSolved ? "Export Harbor task package" : "Run the agent until the judge accepts the flag before exporting a Harbor task."}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-dls-border bg-dls-hover px-3 text-[12px] font-medium text-gray-12 hover:bg-gray-3 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 {harborBusy ? <Loader2 size={12} className="animate-spin" /> : null}
-                <span>Download Harbor Package (.zip)</span>
+                <span>{isSolved ? "Download Harbor Package (.zip)" : "Solve Challenge to Export Harbor Package"}</span>
               </button>
             </div>
           </div>

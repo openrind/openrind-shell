@@ -1,0 +1,149 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import http from "node:http";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import {
+  buildCtfRunSpans,
+  emitCtfRunEvidence,
+  resolveCtfCaptureConfig,
+} from "../../electron/openshell/ctf-evidence.mjs";
+
+test("emitCtfRunEvidence uploads all traces, screenshots, spans, and events under the run folder project", async () => {
+  const received = { artifacts: [], spans: [], events: [] };
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+    if (req.url === "/artifacts") received.artifacts.push(body);
+    else if (req.url === "/spans") {
+      received.spans.push(...body);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ written: body.length, duplicates: 0, errors: [] }));
+      return;
+    } else if (req.url === "/internal/capture/events") received.events.push(body);
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end("{}");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+
+  const artifactsDir = await mkdtemp(join(tmpdir(), "ctf-evidence-artifacts-"));
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]);
+  await writeFile(join(artifactsDir, "step-1.png"), png);
+
+  try {
+    const runName = "blind-sql-oracle-2026-12-10-14-30-05";
+    const config = resolveCtfCaptureConfig({
+      OPENRIND_CTF_COLLECTOR_URL: `http://127.0.0.1:${port}`,
+    }, {
+      adminToken: "test-token",
+      project: runName,
+    });
+    assert.equal(config.enabled, true);
+    assert.equal(config.collectorUrl, `http://127.0.0.1:${port}`);
+    assert.equal(config.project, runName);
+
+    const trajectory = {
+      format: "openrind-ctf-trajectory/v1",
+      runId: "ctf-blind-sql-oracle-1",
+      runName,
+      sessionId: "blind-sql-oracle:123456789012",
+      model: "moonshotai/kimi-k2.5",
+      startedAt: "2026-12-10T14:30:05.000Z",
+      completedAt: "2026-12-10T14:31:00.000Z",
+      task: { id: "blind-sql-oracle", title: "Blind SQL Oracle", description: "Extract the flag." },
+      steps: [
+        {
+          number: 1,
+          at: "2026-12-10T14:30:10.000Z",
+          thought: "Inspect the page",
+          tool: "browser",
+          action: { action: "snapshot", selector: "", value: "" },
+          observation: "<html>login</html>",
+          durationMs: 500,
+          screenshot: { path: join(artifactsDir, "step-1.png") },
+        },
+      ],
+      judge: { accepted: true, submittedAt: "2026-12-10T14:31:00.000Z", submission: "flag{ok}" },
+    };
+    const agentEventsJsonl = [
+      JSON.stringify({
+        kind: "model_call",
+        at: "2026-12-10T14:30:08.000Z",
+        turn: 1,
+        model: "moonshotai/kimi-k2.5",
+        sessionId: trajectory.sessionId,
+        runId: trajectory.runId,
+        request: { model: "moonshotai/kimi-k2.5", messages: [{ role: "user", content: "Solve." }] },
+        response: { choices: [{ message: { role: "assistant", content: '{"thought":"Inspect","tool":"browser"}' } }] },
+      }),
+    ].join("\n") + "\n";
+    const challengeEventsJsonl = JSON.stringify({ kind: "judge", correct: true }) + "\n";
+
+    const result = await emitCtfRunEvidence({
+      config,
+      task: trajectory.task,
+      runId: trajectory.runId,
+      runName,
+      sessionId: trajectory.sessionId,
+      model: trajectory.model,
+      solved: true,
+      stopped: false,
+      trajectory,
+      trajectoryJson: JSON.stringify(trajectory, null, 2),
+      agentEventsJsonl,
+      challengeEventsJsonl,
+      artifactsDir,
+      log: () => {},
+    });
+
+    assert.deepEqual(result.problems, []);
+    assert.equal(result.project, runName);
+    assert.equal(received.artifacts.length, 4);
+    assert.ok(received.artifacts.some((a) => a.artifact_id.endsWith("-trajectory.json") === false && a.artifact_id.startsWith("traj-")));
+    assert.ok(received.artifacts.some((a) => a.artifact_id.startsWith("agent-events-")));
+    assert.ok(received.artifacts.some((a) => a.artifact_id.startsWith("challenge-events-")));
+    const shot = received.artifacts.find((a) => a.artifact_id.startsWith("screenshot-"));
+    assert.equal(shot.content_type, "image/png");
+    assert.deepEqual(Buffer.from(shot.content, "base64"), png);
+
+    assert.equal(received.spans.length, 4);
+    assert.deepEqual(received.spans.map((s) => s.kind), ["AGENT", "LLM", "TOOL", "TOOL"]);
+    assert.ok(received.spans.every((s) => s.project === runName));
+    const llmSpan = received.spans.find((s) => s.kind === "LLM");
+    assert.equal(JSON.parse(llmSpan.attributes["llm.input_messages"])[0].content, "Solve.");
+    const stepSpan = received.spans.find((s) => s.name.includes("browser.snapshot"));
+    assert.ok(stepSpan.attributes["screenshot.artifact_id"].startsWith("screenshot-"));
+
+    assert.equal(received.events[0].project, runName);
+    assert.equal(received.events[0].data.type, "task.started");
+    assert.equal(received.events.at(-1).data.type, "outcome.observed");
+    assert.equal(received.events.at(-1).data.verdict, "pass");
+    assert.equal(received.events.at(-1).data.evidence_artifact_ids.length, 4);
+  } finally {
+    server.close();
+    await rm(artifactsDir, { recursive: true, force: true });
+  }
+});
+
+test("buildCtfRunSpans links screenshots by basename when artifact_id is not on the step", () => {
+  const spans = buildCtfRunSpans({
+    project: "demo-2026-12-10-10-00-00",
+    task: { id: "demo" },
+    runId: "run-1",
+    runName: "demo-2026-12-10-10-00-00",
+    sessionId: "demo:1",
+    model: "test/model",
+    trajectory: {
+      startedAt: "2026-12-10T10:00:00.000Z",
+      completedAt: "2026-12-10T10:00:05.000Z",
+      steps: [{ number: 1, tool: "browser", action: { action: "open", value: "/" }, screenshot: { path: "artifacts/step-1.png" } }],
+    },
+    artifacts: [{ name: "step-1.png", artifactId: "screenshot-run-1-step-1.png", sha256: "a".repeat(64), url: "http://x/artifacts/1" }],
+  });
+  const tool = spans.find((s) => s.kind === "TOOL");
+  assert.equal(tool.attributes["screenshot.artifact_id"], "screenshot-run-1-step-1.png");
+});

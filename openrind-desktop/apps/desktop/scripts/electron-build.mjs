@@ -56,6 +56,10 @@ copyFileSync(
   resolve(repoRoot, "packages/ctf-runtime/src/tasks.mjs"),
   resolve(electronRoot, "openshell/ctf-tasks.mjs"),
 );
+copyFileSync(
+  resolve(repoRoot, "packages/ctf-runtime/src/run-layout.mjs"),
+  resolve(electronRoot, "openshell/ctf-run-layout.mjs"),
+);
 // OPENRIND_DESKTOP_ELECTRON_BUILD tells Vite to emit relative asset paths so
 // index.html resolves /assets/* correctly when loaded via file:// from
 // inside the packaged .app bundle.

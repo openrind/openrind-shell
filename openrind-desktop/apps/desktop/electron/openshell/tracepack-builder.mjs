@@ -17,7 +17,7 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { basename } from "node:path";
+import { basename, isAbsolute, join } from "node:path";
 import { createZipBuffer } from "./harbor-exporter.mjs";
 
 const TRACEPACK_SCHEMA_VERSION = "1.0.0";
@@ -50,6 +50,7 @@ function stableSpanId(input) {
  * @param {Array<object>} [options.agentEvents=[]] - Raw agent events (browser_setup, model_call, agent_step, etc.).
  * @param {Array<object>} [options.challengeEvents=[]] - Raw challenge server events (site proxy, judge, etc.).
  * @param {Array<object>} [options.haloopSpans=[]] - Optional Haloop model spans.
+ * @param {string} [options.bundleDir] - Run directory used to resolve relative screenshot paths.
  * @returns {{ files: Array<{ path: string, content: string | Buffer }>, manifest: object }}
  */
 export function buildTracePackFiles({
@@ -57,6 +58,7 @@ export function buildTracePackFiles({
   agentEvents = [],
   challengeEvents = [],
   haloopSpans = [],
+  bundleDir = "",
 } = {}) {
   const task = trajectory.task || {};
   const taskId = task.id || "challenge";
@@ -222,14 +224,37 @@ export function buildTracePackFiles({
       rawObsArtifact = recordArtifact(`step-${i + 1}-raw-obs.txt`, rawObs, "text/plain");
     }
 
-    // Check for screenshot binary files on disk to preserve them in the archive
+    // Check for screenshot binary files on disk to preserve them in the archive.
+    // Fall back to the run's artifacts/ directory when the trace folder moved.
     let screenshotArtifact = null;
-    const screenshotPath = step.screenshot?.path || step.screenshot_path || step.screenshotPath;
-    if (screenshotPath && existsSync(screenshotPath)) {
-      try {
-        const pngBuf = readFileSync(screenshotPath);
-        screenshotArtifact = recordArtifact(basename(screenshotPath), pngBuf, "image/png");
-      } catch {}
+    let screenshotMissing = false;
+    const screenshotMeta = step.screenshot || {};
+    const screenshotPath = screenshotMeta.path || step.screenshot_path || step.screenshotPath;
+    if (screenshotPath || screenshotMeta.sha256) {
+      let resolvedShot = screenshotPath && existsSync(screenshotPath) ? screenshotPath : null;
+      if (!resolvedShot && screenshotPath && bundleDir) {
+        const fileName = String(screenshotPath).split(/[\\/]/).pop() || "";
+        const candidateArtifacts = join(bundleDir, "artifacts", fileName);
+        const candidateDirect = join(bundleDir, fileName);
+        const candidateRelative = join(bundleDir, screenshotPath);
+        if (existsSync(candidateArtifacts)) {
+          resolvedShot = candidateArtifacts;
+        } else if (existsSync(candidateDirect)) {
+          resolvedShot = candidateDirect;
+        } else if (existsSync(candidateRelative)) {
+          resolvedShot = candidateRelative;
+        }
+      }
+      if (resolvedShot) {
+        try {
+          const pngBuf = readFileSync(resolvedShot);
+          screenshotArtifact = recordArtifact(basename(resolvedShot), pngBuf, "image/png");
+        } catch {
+          screenshotMissing = true;
+        }
+      } else {
+        screenshotMissing = true;
+      }
     }
 
     conversationLines.push(JSON.stringify({
@@ -241,6 +266,10 @@ export function buildTracePackFiles({
       ...(obsArtifact ? { artifact: obsArtifact } : {}),
       ...(rawObsArtifact ? { raw_artifact: rawObsArtifact } : {}),
       ...(screenshotArtifact ? { screenshot_artifact: screenshotArtifact } : {}),
+      ...(screenshotMissing ? {
+        screenshot_missing: true,
+        ...(screenshotMeta.sha256 ? { screenshot_sha256: screenshotMeta.sha256 } : {}),
+      } : {}),
     }));
 
     // If agentEvents wasn't provided, build eventLine from step
@@ -335,14 +364,21 @@ export function buildTracePackFiles({
   }
 
   // 4. Root OTLP Span (Standard OTLP JSON lowerCamelCase schema)
+  // Use the recorded run end, never the export wall-clock time.
   const rootStartMs = new Date(startedAt).getTime();
+  const lastStepEndMs = steps.reduce((max, step, i) => {
+    const s = new Date(step.at || startedAt).getTime();
+    return Number.isFinite(s) ? Math.max(max, s + (Number(step.durationMs) || 0)) : max;
+  }, rootStartMs);
+  const recordedEndMs = Date.parse(trajectory.completedAt || trajectory.judge?.submittedAt || "");
+  const rootEndMs = Number.isFinite(recordedEndMs) ? Math.max(recordedEndMs, lastStepEndMs) : lastStepEndMs;
   const rootSpan = {
     traceId,
     spanId: rootSpanId,
     name: `openrind.ctf.${taskId}`,
     kind: 2, // SPAN_KIND_SERVER
     startTimeUnixNano: String(BigInt(rootStartMs) * 1000000n),
-    endTimeUnixNano: String(BigInt(Date.now()) * 1000000n),
+    endTimeUnixNano: String(BigInt(rootEndMs) * 1000000n),
     attributes: [
       { key: "openrind.task.id", value: { stringValue: taskId } },
       { key: "openrind.task.title", value: { stringValue: task.title || taskId } },
@@ -423,6 +459,9 @@ export function buildTracePackFiles({
       title: task.title || taskId,
       category: task.category || "web",
     },
+    run_name: trajectory.runName || null,
+    integrity: trajectory.integrity || null,
+    upload: trajectory.upload || null,
     profiles,
     model: trajectory.model || "unknown",
     capture: {
@@ -487,7 +526,7 @@ export function buildTracePackFiles({
     path: "tracepack/receipts/run.json",
     content: JSON.stringify(
       {
-        run_id: traceId,
+        run_id: runId,
         trace_id: traceId,
         receipt_type: "local_export",
         status: isComplete ? "local_export_complete" : "local_export_incomplete",

@@ -52,7 +52,7 @@ function syntheticTrajectory(folderPath) {
   };
 }
 
-test("obfuscateClientSideFlags obfuscates plaintext flag tokens in client assets", () => {
+test("obfuscateClientSideFlags obfuscates client assets and moves backend Python flags to /flag.txt", () => {
   const files = [
     {
       path: "environment/workspace/site/app.js",
@@ -70,8 +70,9 @@ test("obfuscateClientSideFlags obfuscates plaintext flag tokens in client assets
   assert.match(files[0].content, /atob\(/);
   assert.ok(!files[0].content.includes("flag{super_secret_123}"));
 
-  // Backend Python code is untouched
-  assert.equal(files[1].content, 'FLAG = "flag{super_secret_123}"');
+  // Backend Python reads the runtime flag file instead of embedding plaintext
+  assert.equal(files[1].content, 'FLAG = open("/flag.txt").read().strip()');
+  assert.ok(!files[1].content.includes("flag{super_secret_123}"));
 });
 
 test("buildHarborTaskFilesFromCtf generates leak-free, anti-cheat Harbor 1.5 task files", async () => {
@@ -121,6 +122,56 @@ test("buildHarborTaskFilesFromCtf generates leak-free, anti-cheat Harbor 1.5 tas
     assert.ok(dockerfile, "environment/Dockerfile must exist");
     assert.match(dockerfile.content, /\/flag\.txt/, "Dockerfile must install /flag.txt");
     assert.match(dockerfile.content, /\/opt\/openrind-ctf\/task\/flag\.txt/, "Dockerfile must install the runtime task flag");
+
+    // 8. Oracle solve.sh replays HTTP requests so it passes verify.py anti-cheat
+    const solveSh = files.find((f) => f.path === "solution/solve.sh");
+    assert.match(solveSh.content, /curl -sS -o \/dev\/null 'http:\/\/localhost:19401\/'/);
+    const verifyPy = files.find((f) => f.path === "tests/verify.py");
+    assert.match(verifyPy.content, /\.web_service_baseline/);
+  } finally {
+    await rm(taskDir, { recursive: true, force: true });
+  }
+});
+
+test("buildHarborTaskFilesFromCtf excludes trace folders and metadata files that leak flags", async () => {
+  const taskDir = await createSyntheticTaskDir();
+  try {
+    await writeFile(join(taskDir, "chall", "flag"), `${SYNTHETIC_FLAG}\n`);
+    await writeFile(join(taskDir, "REHOST.md"), `Flag: ${SYNTHETIC_FLAG}\nPort: 8080\n`);
+    await mkdir(join(taskDir, "ctf-traces", "run-1"), { recursive: true });
+    await writeFile(join(taskDir, "ctf-traces", "run-1", "old-trajectory.json"), JSON.stringify({ flag: SYNTHETIC_FLAG }));
+
+    const files = await buildHarborTaskFilesFromCtf(syntheticTrajectory(taskDir));
+    const paths = files.map((f) => f.path);
+    assert.ok(!paths.some((p) => p.includes("ctf-traces")), "must not copy ctf-traces into workspace");
+    assert.ok(!paths.some((p) => p.endsWith("/flag") || p.endsWith("REHOST.md") || p.endsWith("challenge.json")));
+    for (const f of files) {
+      const text = Buffer.isBuffer(f.content) ? f.content.toString("utf8") : String(f.content);
+      if (f.path.startsWith("environment/workspace/")) {
+        assert.ok(!text.includes(SYNTHETIC_FLAG), `workspace file ${f.path} leaked the flag`);
+      }
+    }
+  } finally {
+    await rm(taskDir, { recursive: true, force: true });
+  }
+});
+
+test("buildHarborTaskFilesFromCtf refuses unsolved trajectories and honors backendPort", async () => {
+  const taskDir = await createSyntheticTaskDir();
+  try {
+    const unsolved = {
+      ...syntheticTrajectory(taskDir),
+      judge: { accepted: false, submission: "flag{wrong_guess}" },
+    };
+    await assert.rejects(() => buildHarborTaskFilesFromCtf(unsolved), /unsolved or unverified/);
+
+    const customPort = syntheticTrajectory(taskDir);
+    customPort.task.backendPort = 5000;
+    const files = await buildHarborTaskFilesFromCtf(customPort);
+    const startLine = files.find((f) => f.path === "environment/Dockerfile").content;
+    const b64 = startLine.match(/echo '([A-Za-z0-9+/=]+)' \| base64 -d > \/usr\/local\/bin\/start-web-service/)[1];
+    const decoded = Buffer.from(b64, "base64").toString("utf8");
+    assert.match(decoded, /BACKEND_PORT=5000/);
   } finally {
     await rm(taskDir, { recursive: true, force: true });
   }

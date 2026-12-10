@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -220,6 +220,48 @@ test("Observed model requests in agentEvents preserve real prompt canaries and a
   // 4. Source records preserved
   assert.ok(files.some((f) => f.path === "tracepack/source-records/trajectory.json"));
   assert.ok(files.some((f) => f.path === "tracepack/source-records/agent-events.jsonl"));
+});
+
+test("TracePack preserves real run end time, raw run_id, and resolves moved screenshots via bundleDir", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tracepack-bundle-"));
+  try {
+    const artifactsDir = join(dir, "artifacts");
+    await mkdir(artifactsDir, { recursive: true });
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    await writeFile(join(artifactsDir, "step-1.png"), png);
+
+    const trajectory = {
+      ...SAMPLE_TRAJECTORY,
+      runId: "ctf-synthetic-web-1790000000000",
+      runName: "synthetic-web-2026-12-10-10-00-00",
+      completedAt: "2026-10-22T10:02:00.000Z",
+      steps: [
+        {
+          ...SAMPLE_TRAJECTORY.steps[0],
+          at: "2026-10-22T10:00:05.000Z",
+          screenshot: { path: "C:\\old-machine\\ctf-traces\\synthetic-web-2026-12-10-10-00-00\\artifacts\\step-1.png", sha256: "abc" },
+        },
+        SAMPLE_TRAJECTORY.steps[1],
+      ],
+    };
+
+    const { files, manifest } = buildTracePackFiles({ trajectory, bundleDir: dir });
+    const otlp = JSON.parse(files.find((f) => f.path === "tracepack/otlp/traces.json").content);
+    const rootSpan = otlp.resourceSpans[0].scopeSpans[0].spans[0];
+    assert.equal(rootSpan.endTimeUnixNano, String(BigInt(Date.parse("2026-10-22T10:02:00.000Z")) * 1000000n));
+
+    const receipt = JSON.parse(files.find((f) => f.path === "tracepack/receipts/run.json").content);
+    assert.equal(receipt.run_id, "ctf-synthetic-web-1790000000000");
+    assert.equal(manifest.run_name, "synthetic-web-2026-12-10-10-00-00");
+
+    const artifactFiles = files.filter((f) => /^tracepack\/artifacts\/[0-9a-f]{64}$/.test(f.path));
+    assert.equal(artifactFiles.length, 1);
+    assert.deepEqual(artifactFiles[0].content, png);
+    const conv = files.find((f) => f.path === "tracepack/conversation.jsonl").content.trim().split("\n").map(JSON.parse);
+    assert.ok(conv.some((turn) => turn.screenshot_artifact));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("Trajectory JSON loaded from disk processes cleanly", async () => {

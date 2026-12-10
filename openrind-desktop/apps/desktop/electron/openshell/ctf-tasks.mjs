@@ -45,6 +45,8 @@ export function publicTask(task) {
     id: task.id,
     title: task.title,
     description: task.description,
+    category: task.category || 'web',
+    backendPort: Number(task.backendPort || task.internal_port || 8080),
     sitePath: task.sitePath,
     license: task.license ?? null,
     redistributable: task.redistributable !== false,

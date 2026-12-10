@@ -12,6 +12,7 @@ import { createTracePackZip } from "./tracepack-builder.mjs";
 import { projectToSellTraces } from "./selltraces-projector.mjs";
 import { generateHarborTaskFromTrajectory } from "./generate-harbor-task.mjs";
 import { getAllTasks, registerDynamicTask } from "./ctf-tasks.mjs";
+import { allocateRunDirectory, findLatestTraceInRoot } from "./ctf-run-layout.mjs";
 import { checkTrajectoryIntegrity, emitCtfRunEvidence, resolveCtfCaptureConfig } from "./ctf-evidence.mjs";
 
 const DEFAULT_CTF_MODEL = "openai/gpt-4o";
@@ -172,15 +173,17 @@ async function writeFileAtomic(path, content) {
 
 // Env-first collector config; falls back to the stored Haloop gateway/admin
 // credentials so the Desktop flow works without extra environment setup.
-async function resolveCtfCaptureConfigWithCredentials() {
-  let config = resolveCtfCaptureConfig(process.env);
+async function resolveCtfCaptureConfigWithCredentials(runName = null) {
+  let config = resolveCtfCaptureConfig(process.env, { project: runName || undefined });
   if (config.enabled) return config;
   let gatewayUrl = "";
   let adminToken = "";
+  let producerToken = "";
   try { gatewayUrl = (await getCredential("haloopGatewayUrl")) || ""; } catch {}
   try { adminToken = (await getCredential("w8AdminToken")) || ""; } catch {}
-  if (!gatewayUrl && !adminToken) return config;
-  config = resolveCtfCaptureConfig(process.env, { gatewayUrl, adminToken });
+  try { producerToken = (await getCredential("w8CaptureProducerToken")) || ""; } catch {}
+  if (!gatewayUrl && !adminToken && !producerToken) return config;
+  config = resolveCtfCaptureConfig(process.env, { gatewayUrl, adminToken, producerToken, project: runName || undefined });
   return config;
 }
 
@@ -997,19 +1000,19 @@ export function createCtfService() {
     }
   }
 
-  async function findTraceFile(taskId) {
+  async function findLatestTrace(taskId) {
     if (activeDirectory && existsSync(activeDirectory)) {
-      const activeFile = join(activeDirectory, "ctf-traces", `${taskId}-trajectory.json`);
-      if (existsSync(activeFile)) return activeFile;
-      // When a custom workspace is active, do not fall back to pre-solved repository benchmark traces.
-      return null;
+      return findLatestTraceInRoot(join(activeDirectory, "ctf-traces"), taskId);
     }
-    const repoFile = join(getRepoTracesDir(), `${taskId}-trajectory.json`);
-    if (existsSync(repoFile)) return repoFile;
+    const fromRepo = await findLatestTraceInRoot(getRepoTracesDir(), taskId);
+    if (fromRepo) return fromRepo;
     const userDir = await getUserCtfDir();
-    const userFile = join(userDir, "traces", `${taskId}-trajectory.json`);
-    if (existsSync(userFile)) return userFile;
-    return null;
+    return findLatestTraceInRoot(join(userDir, "traces"), taskId);
+  }
+
+  async function findTraceFile(taskId) {
+    const latest = await findLatestTrace(taskId);
+    return latest ? latest.trajectoryPath : null;
   }
 
   return {
@@ -1504,9 +1507,15 @@ export function createCtfService() {
       let finalFlag = "";
       const cookieJar = new Map();
 
-      const targetDir = activeDirectory && existsSync(activeDirectory)
+      const tracesRoot = activeDirectory && existsSync(activeDirectory)
         ? join(activeDirectory, "ctf-traces")
         : (task.folderPath ? join(dirname(task.folderPath), "ctf-traces") : null);
+      const userDir = await getUserCtfDir();
+      const { runName, runDir, artifactsDir } = await allocateRunDirectory(
+        tracesRoot || join(userDir, "traces"),
+        task.id,
+        new Date(runStart),
+      );
 
       const recordSiteEvent = (method, path, status = 200) => {
         challengeEvents.push({
@@ -1522,6 +1531,7 @@ export function createCtfService() {
       const saveTraces = async (wasSolved, flag, wasStopped = false) => {
         const finishedAt = new Date().toISOString();
         const sessionId = `${task.id}:${runId.slice(-12)}`;
+        let agentEventsJsonl = "";
         // The accepted submission is the LAST submit step; an earlier rejected
         // attempt must not become the run's submittedAt.
         const submitStep = steps.findLast(s => s.tool === "submit" || (s.action && s.action.flag));
@@ -1529,12 +1539,14 @@ export function createCtfService() {
         const trajectory = {
           format: "openrind-ctf-trajectory/v1",
           runId,
+          runName,
           sessionId,
           status: wasStopped ? "stopped" : "completed",
           task: {
             id: task.id,
             title: task.title,
             description: task.description,
+            category: task.category || "web",
             sitePath: task.sitePath,
             image: imageName,
             backendPort: task.backendPort || 8080,
@@ -1600,6 +1612,7 @@ export function createCtfService() {
 
           const trajectoryJson = JSON.stringify(trajectory, null, 2);
           const agentEventsLines = combinedEvents.map((e) => JSON.stringify(e)).join("\n") + "\n";
+          agentEventsJsonl = agentEventsLines;
 
           const challengeEventsLines = (challengeEvents.length > 0 ? challengeEvents : [
             {
@@ -1611,32 +1624,26 @@ export function createCtfService() {
             }
           ]).map((e) => JSON.stringify(e)).join("\n") + "\n";
 
-          // 1. If activeDirectory is set, save in activeDirectory/ctf-traces/
-          const targetDir = activeDirectory && existsSync(activeDirectory)
-            ? join(activeDirectory, "ctf-traces")
-            : (task.folderPath ? join(dirname(task.folderPath), "ctf-traces") : null);
+          // 1. Save all three trace files inside ctf-traces/<runName>/
+          await mkdir(runDir, { recursive: true });
+          await writeFileAtomic(join(runDir, `${task.id}-trajectory.json`), trajectoryJson);
+          await writeFileAtomic(join(runDir, `${task.id}-agent-events.jsonl`), agentEventsLines);
+          await writeFileAtomic(join(runDir, `${task.id}-challenge-events.jsonl`), challengeEventsLines);
 
-          if (targetDir) {
-            await mkdir(targetDir, { recursive: true });
-            await writeFileAtomic(join(targetDir, `${task.id}-trajectory.json`), trajectoryJson);
-            await writeFileAtomic(join(targetDir, `${task.id}-agent-events.jsonl`), agentEventsLines);
-            await writeFileAtomic(join(targetDir, `${task.id}-challenge-events.jsonl`), challengeEventsLines);
-          }
-
-          // 2. Also save to user appdata traces
-          const userDir = await getUserCtfDir();
-          const tracesDir = join(userDir, "traces");
-          await mkdir(tracesDir, { recursive: true });
-          await writeFileAtomic(join(tracesDir, `${task.id}-trajectory.json`), trajectoryJson);
+          // 2. Mirror the latest trajectory into user appdata for quick lookup
+          const userTracesDir = join(userDir, "traces");
+          await mkdir(userTracesDir, { recursive: true });
+          await writeFileAtomic(join(userTracesDir, `${task.id}-trajectory.json`), trajectoryJson);
         } catch (err) {
           console.error("Failed to save trajectory:", err);
         }
 
-        // 3. Collector evidence (task.started, artifacts, outcome.observed).
+        // 3. Automated Haloop upload (spans, all traces, screenshots, evidence).
         //    Best-effort: a collector outage must never fail the CTF run.
         try {
-          const captureConfig = await resolveCtfCaptureConfigWithCredentials();
+          const captureConfig = await resolveCtfCaptureConfigWithCredentials(runName);
           if (captureConfig.enabled) {
+            onStatus?.({ phase: "uploading", message: `Uploading run traces and artifacts to Haloop project ${runName}...` });
             const challengeEventsJsonl = (challengeEvents.length > 0 ? challengeEvents : [
               {
                 kind: "judge",
@@ -1646,21 +1653,47 @@ export function createCtfService() {
                 correct: wasSolved,
               }
             ]).map((e) => JSON.stringify(e)).join("\n") + "\n";
-            await emitCtfRunEvidence({
+            const uploadResult = await emitCtfRunEvidence({
               config: captureConfig,
               task,
               runId,
+              runName,
               sessionId,
               model: effectiveModel,
               solved: wasSolved,
               stopped: wasStopped,
+              trajectory,
               trajectoryJson: JSON.stringify(trajectory, null, 2),
+              agentEventsJsonl,
               challengeEventsJsonl,
+              artifactsDir,
               verifierName: "challenge-server.mjs",
             });
+            trajectory.upload = {
+              project: uploadResult.project,
+              status: uploadResult.problems.length === 0 ? "uploaded" : "partial",
+              spansWritten: uploadResult.spansWritten,
+              artifactsUploaded: uploadResult.artifactsUploaded,
+              problems: uploadResult.problems,
+              uploadedAt: new Date().toISOString(),
+            };
+            await writeFileAtomic(
+              join(runDir, "upload-receipt.json"),
+              JSON.stringify(trajectory.upload, null, 2),
+            );
+            await writeFileAtomic(join(runDir, `${task.id}-trajectory.json`), JSON.stringify(trajectory, null, 2));
+            onStatus?.({
+              phase: "uploaded",
+              message: uploadResult.problems.length === 0
+                ? `Saved run ${runName} and uploaded ${uploadResult.spansWritten} spans + ${uploadResult.artifactsUploaded} artifacts to Haloop.`
+                : `Saved run ${runName}; Haloop upload completed with ${uploadResult.problems.length} warning(s).`,
+            });
+          } else {
+            trajectory.upload = { project: runName, status: "skipped", reason: "Haloop collector is not configured." };
           }
         } catch (err) {
           console.error("[CTF evidence] unexpected emitter failure:", err);
+          trajectory.upload = { project: runName, status: "failed", reason: err.message };
         }
         return trajectory;
       };
@@ -2094,10 +2127,9 @@ Return only valid JSON matching the schema. Keep thoughts concise (1-2 sentences
             const turnDuration = Date.now() - turnStart;
 
             let screenshotArtifact = null;
-            if (targetDir) {
-              const artifactsDir = join(targetDir, "artifacts");
+            if (artifactsDir) {
               await mkdir(artifactsDir, { recursive: true }).catch(() => {});
-              const ssPath = join(artifactsDir, `${task.id}-step-${turn}.png`);
+              const ssPath = join(artifactsDir, `step-${turn}.png`);
               screenshotArtifact = await capturePageScreenshot(currentUrl, cookieJar, ssPath);
             }
 
@@ -2172,6 +2204,47 @@ Return only valid JSON matching the schema. Keep thoughts concise (1-2 sentences
       }
     },
 
+    async uploadRun(taskId) {
+      await ensureCustomTasksLoaded();
+      const bundle = await this.loadTraceBundle(taskId);
+      if (!bundle?.trajectory) {
+        throw new Error(`No trajectory found for task ${taskId}. Please run the agent first.`);
+      }
+      const { trajectory, agentEvents, challengeEvents, runName, runDir, artifactsDir } = bundle;
+      const captureConfig = await resolveCtfCaptureConfigWithCredentials(runName);
+      if (!captureConfig.enabled) {
+        throw new Error("Haloop collector is not configured. Set Haloop Gateway URL and Admin/Producer Token in Settings → Environment.");
+      }
+      const result = await emitCtfRunEvidence({
+        config: captureConfig,
+        task: trajectory.task,
+        runId: trajectory.runId,
+        runName,
+        sessionId: trajectory.sessionId,
+        model: trajectory.model,
+        solved: Boolean(trajectory.judge?.accepted || trajectory.solved),
+        stopped: Boolean(trajectory.stopped),
+        trajectory,
+        trajectoryJson: JSON.stringify(trajectory, null, 2),
+        agentEventsJsonl: agentEvents.map((e) => JSON.stringify(e)).join("\n") + (agentEvents.length ? "\n" : ""),
+        challengeEventsJsonl: challengeEvents.map((e) => JSON.stringify(e)).join("\n") + (challengeEvents.length ? "\n" : ""),
+        artifactsDir,
+        verifierName: trajectory.judge?.verifiedBy || "challenge-server.mjs",
+      });
+      const receipt = {
+        project: result.project,
+        status: result.problems.length === 0 ? "uploaded" : "partial",
+        spansWritten: result.spansWritten,
+        artifactsUploaded: result.artifactsUploaded,
+        problems: result.problems,
+        uploadedAt: new Date().toISOString(),
+      };
+      if (runDir) {
+        await writeFileAtomic(join(runDir, "upload-receipt.json"), JSON.stringify(receipt, null, 2));
+      }
+      return receipt;
+    },
+
     async exportHarbor(taskId, outPath) {
       await ensureCustomTasksLoaded();
       const trace = await this.getTrace(taskId);
@@ -2181,14 +2254,27 @@ Return only valid JSON matching the schema. Keep thoughts concise (1-2 sentences
     },
 
     async loadTraceBundle(taskId) {
-      const trajPath = await findTraceFile(taskId);
-      if (!trajPath) return null;
-      const dir = dirname(trajPath);
+      const latest = await findLatestTrace(taskId);
+      if (!latest) return null;
+      const { trajectoryPath: trajPath, runDir, runName } = latest;
+      const dir = runDir || dirname(trajPath);
+      const artifactsDir = join(dir, "artifacts");
       let trajectory = null;
       try {
         trajectory = JSON.parse(await readFile(trajPath, "utf8"));
       } catch {
         return null;
+      }
+      if (trajectory && Array.isArray(trajectory.steps)) {
+        for (const step of trajectory.steps) {
+          const recorded = step?.screenshot?.path;
+          if (typeof recorded === "string" && recorded && !existsSync(recorded)) {
+            const candidate = join(artifactsDir, basename(recorded));
+            if (existsSync(candidate)) {
+              step.screenshot = { ...step.screenshot, path: candidate };
+            }
+          }
+        }
       }
       const agentEventsPath = join(dir, `${taskId}-agent-events.jsonl`);
       const challengeEventsPath = join(dir, `${taskId}-challenge-events.jsonl`);
@@ -2219,6 +2305,9 @@ Return only valid JSON matching the schema. Keep thoughts concise (1-2 sentences
         trajectory,
         agentEvents,
         challengeEvents,
+        runName: runName || trajectory?.runName || null,
+        runDir: dir,
+        artifactsDir,
         sourceFilesStatus: {
           trajectory: Boolean(trajectory),
           agentEvents: existsSync(agentEventsPath),
@@ -2234,9 +2323,9 @@ Return only valid JSON matching the schema. Keep thoughts concise (1-2 sentences
       if (!bundle || !bundle.trajectory) {
         throw new Error(`No trajectory found for task ${taskId}. Please run the agent first.`);
       }
-      const { buffer, manifest } = createTracePackZip(bundle);
+      const { buffer, manifest } = createTracePackZip({ ...bundle, bundleDir: bundle.runDir });
       await writeFile(outPath, buffer);
-      return { canceled: false, path: outPath, manifest };
+      return { canceled: false, path: outPath, manifest, runName: bundle.runName };
     },
 
     async getSellTracesPreview(taskId) {

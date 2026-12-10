@@ -27,9 +27,12 @@ Metadata comes from the directory itself:
 
 In Openrind Desktop, select the directory that contains the challenges. The
 Desktop service scans it, registers each discovered task, and lists it in the
-CTF sidebar. A run writes its evidence to `<tasks-dir>/ctf-traces/`:
-`<id>-trajectory.json`, `<id>-agent-events.jsonl`, and
-`<id>-challenge-events.jsonl`.
+CTF sidebar. Each run writes its evidence to a unique per-run folder
+`<tasks-dir>/ctf-traces/<id>-YYYY-MM-DD-HH-MM-SS/` containing
+`<id>-trajectory.json`, `<id>-agent-events.jsonl`,
+`<id>-challenge-events.jsonl`, an `artifacts/` subfolder for screenshots, and
+`upload-receipt.json` when a Haloop upload was attempted. Running the same
+challenge twice never overwrites an earlier run.
 
 ## Runtime Design
 
@@ -62,22 +65,29 @@ model requests and failures, browser actions, observations, and judge results.
 Model requests go directly to OpenRouter in this developer test.
 
 **Independent Trace Architecture:**
-The CTF agent **does not use w8-Haloop** for model traffic and does not emit OTLP
-spans over the gateway. Instead, it writes all run evidence directly as local
-JSON/JSONL files (`trajectory.json`, `events.jsonl`, `challenge-events.jsonl`)
-into a local `ctf-traces/` directory within the user-selected tasks folder
-(e.g. `<tasks-dir>/ctf-traces/`). Any browser screenshots or DOM artifacts
-captured for CTF evaluation are stored locally inside this folder.
+The CTF agent **does not route model traffic through w8-Haloop**. Instead, it
+writes all run evidence directly as local JSON/JSONL files
+(`<id>-trajectory.json`, `<id>-agent-events.jsonl`,
+`<id>-challenge-events.jsonl`) into a per-run folder
+`<tasks-dir>/ctf-traces/<id>-YYYY-MM-DD-HH-MM-SS/`. Browser screenshots are
+stored in that run folder's `artifacts/` subfolder.
 
-**Optional collector evidence:** when a collector URL and producer token are
-configured (`OPENRIND_CTF_COLLECTOR_URL` or `HALOOP_COLLECTOR_URL`, or derived
-from `HALOOP_GATEWAY_URL`, plus `W8_CAPTURE_PRODUCER_TOKEN` or
-`HALOOP_CAPTURE_TOKEN`), the agent additionally posts run-level evidence
-to the Haloop collector evidence API at the end of each run: `task.started`,
-the trajectory and challenge-event log as content-addressed artifacts, and an
-`outcome.observed` verdict from the challenge judge (emitted for failed and
-stopped runs too). This path is best-effort: collector failures are logged and
-never fail the run. Without that configuration the agent stays fully local.
+**Automated Haloop upload:** when a collector URL and token are configured
+(`OPENRIND_CTF_COLLECTOR_URL` or `HALOOP_COLLECTOR_URL`, or derived from
+`HALOOP_GATEWAY_URL` / the stored Desktop Haloop gateway, plus
+`W8_CAPTURE_PRODUCER_TOKEN`, `HALOOP_CAPTURE_TOKEN`, or the stored admin/producer
+token), the agent automatically uploads the finished run at the end of each run
+under the project name `<id>-YYYY-MM-DD-HH-MM-SS`:
+1. All three trace files and every screenshot in `artifacts/` to `POST /artifacts`.
+2. `AGENT`, `LLM`, and `TOOL` spans to `POST /spans`, populating
+   `data/traces/<project>.traces.jsonl` with the full run history.
+3. Run-level evidence to `POST /internal/capture/events`: `task.started`,
+   `artifact.recorded`, and `outcome.observed` from the challenge judge
+   (emitted for failed and stopped runs too).
+
+This path is best-effort: collector failures are logged and recorded in
+`upload-receipt.json` (and in the trajectory's `upload` field), never failing
+the run. Without that configuration the agent stays fully local.
 
 ## Challenge Images
 
