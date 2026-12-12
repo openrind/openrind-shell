@@ -27,6 +27,8 @@ import { existsSync } from "node:fs";
 import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 
+import { CTF_HARNESS_ID, CTF_TOOLS, projectMessagesToToolCalls } from "./ctf-tools.mjs";
+
 const CAPTURE_SCHEMA_VERSION = 1;
 const PRODUCER_VERSION = "openrind-ctf-evidence/1.1.0";
 // The collector rejects artifact.recorded events whose inline content exceeds
@@ -181,6 +183,39 @@ function toEpochSeconds(value, fallback) {
   return Number.isFinite(ms) ? ms / 1000 : fallback;
 }
 
+function recoverTurnPrefix(modelCalls, index, recoveredCursor) {
+  const call = modelCalls[index];
+  const reqMessages = call.request?.messages || call.messages || [];
+  const rawOutput = call.response?.choices?.[0]?.message;
+  if (!rawOutput || reqMessages.length <= 2) {
+    return { reqMessages, rawOutput, cursor: recoveredCursor };
+  }
+  const prevReq = index > 0
+    ? (modelCalls[index - 1].request?.messages || modelCalls[index - 1].messages)
+    : null;
+  const nextReq = index + 1 < modelCalls.length
+    ? (modelCalls[index + 1].request?.messages || modelCalls[index + 1].messages)
+    : null;
+  const serialized = JSON.stringify(reqMessages);
+  const sharedMutableHistory =
+    (prevReq && JSON.stringify(prevReq) === serialized) ||
+    (nextReq && JSON.stringify(nextReq) === serialized);
+  if (!sharedMutableHistory) {
+    return { reqMessages, rawOutput, cursor: recoveredCursor };
+  }
+  const target = JSON.stringify({ role: rawOutput.role, content: rawOutput.content ?? null });
+  for (let j = Math.max(2, recoveredCursor); j < reqMessages.length; j++) {
+    const candidate = reqMessages[j];
+    if (
+      candidate?.role === "assistant" &&
+      JSON.stringify({ role: candidate.role, content: candidate.content ?? null }) === target
+    ) {
+      return { reqMessages: reqMessages.slice(0, j), rawOutput, cursor: j + 1 };
+    }
+  }
+  return { reqMessages, rawOutput, cursor: recoveredCursor };
+}
+
 /**
  * Build collector /spans payloads for one CTF run. Includes an AGENT root
  * span, LLM spans for observed model calls (OPSD-compatible message shape),
@@ -209,6 +244,7 @@ export function buildCtfRunSpans({
   const rootSpanId = stableHexId(`ctf-root:${runId}`, 16);
   const accepted = Boolean(trajectory?.judge?.accepted ?? trajectory?.solved);
   const artifactByName = new Map(artifacts.map((a) => [a.name, a]));
+  const steps = Array.isArray(trajectory?.steps) ? trajectory.steps : [];
 
   /** @type {Array<Record<string, any>>} */
   const spans = [{
@@ -247,20 +283,34 @@ export function buildCtfRunSpans({
       "openrind.run_id": runId,
       "openrind.run_name": runName,
       "openrind.task.id": task?.id || "challenge",
+      "openrind.harness": trajectory?.harness || CTF_HARNESS_ID,
       "openrind.solved": accepted,
+      "outcome.origin": "verifier",
+      "outcome.verdict": accepted ? "pass" : "fail",
+      "judge.accepted": accepted,
+      ...(trajectory?.contextCompacted ? { "context_compaction": true } : {}),
     },
   }];
 
   const modelCalls = (Array.isArray(agentEvents) ? agentEvents : [])
     .filter((e) => (e.kind === "model_call" || e.kind === "model_request") && (e.request?.messages || e.messages));
 
+  let recoveredCursor = 0;
   for (let i = 0; i < modelCalls.length; i++) {
     const call = modelCalls[i];
-    const reqMessages = call.request?.messages || call.messages || [];
-    const rawOutput = call.response?.choices?.[0]?.message;
+    const recovered = recoverTurnPrefix(modelCalls, i, recoveredCursor);
+    recoveredCursor = recovered.cursor;
+    const reqMessages = recovered.reqMessages;
+    const rawOutput = recovered.rawOutput;
     const outputMessages = rawOutput
       ? [rawOutput]
       : (call.response ? [{ role: "assistant", content: typeof call.response === "string" ? call.response : JSON.stringify(call.response) }] : []);
+    const combined = projectMessagesToToolCalls([...reqMessages, ...outputMessages]);
+    const projectedInputMessages = combined.messages.slice(0, reqMessages.length);
+    const projectedOutput = combined.messages.slice(reqMessages.length);
+    const requestTools = Array.isArray(call.request?.tools) && call.request.tools.length > 0
+      ? call.request.tools
+      : CTF_TOOLS;
     const callStart = toEpochSeconds(call.at, startSec);
     spans.push({
       kind: "LLM",
@@ -276,21 +326,32 @@ export function buildCtfRunSpans({
       ok: call.outcome !== "transport_error" && call.outcome !== "http_or_transport_error",
       attributes: {
         "llm.model_name": call.model || model,
+        "inference.llm.model_name": call.model || model,
         "llm.provider": "openrind-ctf",
-        "llm.input_messages": JSON.stringify(reqMessages),
-        "llm.output_messages": JSON.stringify(outputMessages),
-        "llm.invocation_parameters": JSON.stringify(call.request
-          ? { model: call.request.model || model, temperature: call.request.temperature ?? 0, max_tokens: call.request.max_tokens ?? 2048 }
-          : { model }),
+        "inference.llm.provider": "openrind-ctf",
+        "llm.input_messages": JSON.stringify(projectedInputMessages),
+        "llm.output_messages": JSON.stringify(projectedOutput),
+        "llm.invocation_parameters": JSON.stringify({
+          ...(call.request
+            ? { model: call.request.model || model, temperature: call.request.temperature ?? 0, max_tokens: call.request.max_tokens ?? 2048 }
+            : { model }),
+          tools: requestTools,
+          ...(call.request?.tool_choice ? { tool_choice: call.request.tool_choice } : {}),
+        }),
         "inference.session_id": sessionId,
         "w8.episode.id": sessionId,
         "w8.episode.generation_ordinal": i + 1,
         "openrind.run_id": runId,
+        "openrind.harness": trajectory?.harness || CTF_HARNESS_ID,
+        "w8.opsd.action_encoding": combined.projected ? "json_action_projected" : "native_tool_calls",
+        ...(!accepted && !trajectory?.stopped ? {
+          "w8.openrind.verified_failure": true,
+          "w8.openrind.failure_reason": `Challenge verifier did not accept a flag within ${steps.length} steps (reward=0).`,
+        } : {}),
       },
     });
   }
 
-  const steps = Array.isArray(trajectory?.steps) ? trajectory.steps : [];
   for (let i = 0; i < steps.length; i++) {
     const step = steps[i];
     const stepStart = toEpochSeconds(step.at, startSec);
@@ -554,10 +615,58 @@ export async function emitCtfRunEvidence({
     });
   }
 
+  const recordedEvidenceIds = [];
+  const sendEvent = async (event) => {
+    try {
+      await postJson(
+        `${config.collectorUrl}/internal/capture/events`,
+        evidenceEnvelope({ project: config.project, sessionId, eventId: event.eventId, data: event.data }),
+        auth,
+      );
+      if (event.data.type === "artifact.recorded") {
+        recordedEvidenceIds.push(event.data.artifact_id);
+      }
+    } catch (err) {
+      const problem = `event ${event.data.type} (${event.eventId}) failed: ${err.message}`;
+      problems.push(problem);
+      log(`[CTF evidence] ${problem}`);
+    }
+  };
+
+  for (const event of events) {
+    await sendEvent(event);
+  }
+
+  if (recordedEvidenceIds.length === 0) {
+    const summary = JSON.stringify({
+      run_id: runId,
+      task_id: taskId,
+      model: model || parsedTrajectory.model,
+      solved: accepted,
+      stopped: Boolean(stopped),
+      steps: Array.isArray(parsedTrajectory.steps) ? parsedTrajectory.steps.length : 0,
+    });
+    const summaryBuf = Buffer.from(summary, "utf8");
+    const summarySha = createHash("sha256").update(summaryBuf).digest("hex");
+    const summaryArtifactId = sanitizeIdentifier(`summary-${attemptId}.json`, `summary-${Date.now()}.json`);
+    await sendEvent({
+      eventId: sanitizeIdentifier(`evt-${attemptId}-${summaryArtifactId}`, `evt-${Date.now()}-sum`),
+      data: {
+        type: "artifact.recorded",
+        artifact_id: summaryArtifactId,
+        kind: "other",
+        content: summary,
+        content_type: "application/json",
+        sha256: summarySha,
+        boundary: "final",
+      },
+    });
+  }
+
   const verdict = stopped ? "unknown" : accepted ? "pass" : "fail";
   const trajectorySha = uploadedArtifacts.find((a) => a.name.endsWith("-trajectory.json"))?.sha256
     || sha256Hex(trajectoryJson);
-  events.push({
+  await sendEvent({
     eventId: sanitizeIdentifier(`evt-${attemptId}-outcome`, `evt-${Date.now()}-outcome`),
     data: {
       type: "outcome.observed",
@@ -568,27 +677,13 @@ export async function emitCtfRunEvidence({
       subject_sha256: trajectorySha,
       verifier_name: verifierName,
       verifier_version: verifierVersion,
-      evidence_artifact_ids: uploadedArtifacts.map((a) => a.artifactId),
+      evidence_artifact_ids: [...recordedEvidenceIds],
       ...(verdict === "unknown" ? {} : {
         reward: accepted ? 1 : 0,
         reward_definition: "challenge judge flag acceptance (1 = flag accepted, 0 = run finished without acceptance)",
       }),
     },
   });
-
-  for (const event of events) {
-    try {
-      await postJson(
-        `${config.collectorUrl}/internal/capture/events`,
-        evidenceEnvelope({ project: config.project, sessionId, eventId: event.eventId, data: event.data }),
-        auth,
-      );
-    } catch (err) {
-      const problem = `event ${event.data.type} (${event.eventId}) failed: ${err.message}`;
-      problems.push(problem);
-      log(`[CTF evidence] ${problem}`);
-    }
-  }
 
   if (problems.length === 0) {
     log(`[CTF evidence] project ${config.project}: recorded ${events.length} events, ${spansWritten} spans, ${artifactsUploaded} artifacts (verdict: ${verdict})`);

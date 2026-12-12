@@ -79,7 +79,9 @@ test("TracePack builder creates canonical lossless archive structure", () => {
   assert.equal(turns[0].role, "system");
   assert.equal(turns[1].role, "user");
   assert.equal(turns[2].role, "assistant");
-  assert.equal(turns[3].role, "user");
+  assert.equal(turns[2].tool_calls[0].function.name, "browser");
+  assert.equal(turns[3].role, "tool");
+  assert.equal(turns[3].tool_call_id, turns[2].tool_calls[0].id);
 
   // Verify events.jsonl contains independent judge verdict event
   const eventsFile = files.find((f) => f.path === "tracepack/events.jsonl");

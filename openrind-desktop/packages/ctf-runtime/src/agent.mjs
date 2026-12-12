@@ -192,8 +192,15 @@ async function writeAtomic(path, value) {
 
 function trimHistory(history, maxMessages = 104) {
   const chars = () => history.reduce((sum, message) => sum + String(message.content ?? '').length, 0);
-  while (history.length > 2 && (history.length > maxMessages || chars() > MAX_HISTORY_CHARS)) {
-    history.splice(2, 2);
+  if (history.length <= maxMessages && chars() <= MAX_HISTORY_CHARS) return;
+  const keepRecent = Math.min(8, Math.max(2, maxMessages - 2));
+  const boundary = history.length - keepRecent;
+  for (let i = 2; i < boundary; i++) {
+    const message = history[i];
+    if (message?.role !== 'user' || typeof message.content !== 'string') continue;
+    if (message.content.startsWith('[Earlier observation compacted:')) continue;
+    const firstLine = message.content.split('\n').find(line => line.trim())?.trim() || '';
+    message.content = `[Earlier observation compacted: chars=${message.content.length}${firstLine ? ` | ${firstLine.slice(0, 160)}` : ''}]`;
   }
 }
 
