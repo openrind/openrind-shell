@@ -120,10 +120,12 @@ test("emitCtfRunEvidence uploads all traces, screenshots, spans, and events unde
 
     assert.equal(received.events[0].project, runName);
     assert.equal(received.events[0].data.type, "task.started");
-    assert.equal(received.events.at(-1).data.type, "outcome.observed");
-    assert.equal(received.events.at(-1).data.verdict, "pass");
-    assert.equal(received.events.at(-1).data.evidence_artifact_ids.length, 3);
-    assert.ok(!received.events.at(-1).data.evidence_artifact_ids.some((id) => id.startsWith("screenshot-")));
+    assert.equal(received.events.at(-2).data.type, "outcome.observed");
+    assert.equal(received.events.at(-2).data.verdict, "pass");
+    assert.equal(received.events.at(-2).data.evidence_artifact_ids.length, 3);
+    assert.ok(!received.events.at(-2).data.evidence_artifact_ids.some((id) => id.startsWith("screenshot-")));
+    assert.equal(received.events.at(-1).data.type, "session.closed");
+    assert.equal(received.events.at(-1).data.reason, "completed");
   } finally {
     server.close();
     await rm(artifactsDir, { recursive: true, force: true });
