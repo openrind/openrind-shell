@@ -19,6 +19,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { basename, isAbsolute, join } from "node:path";
 import { createZipBuffer } from "./harbor-exporter.mjs";
+import { actionToToolCall, normalizeChallengeOrigin } from "./ctf-tools.mjs";
 
 const TRACEPACK_SCHEMA_VERSION = "1.0.0";
 const PARSER_VERSION = "1.0.0";
@@ -112,7 +113,7 @@ export function buildTracePackFiles({
       if (msg.role === "system") {
         conversationLines.push(JSON.stringify({
           role: "system",
-          content: typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content),
+          content: normalizeChallengeOrigin(typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content)),
           timestamp: firstModelCall.at || startedAt,
           sequence: sequenceNumber++,
           provenance: "observed_model_request",
@@ -120,7 +121,7 @@ export function buildTracePackFiles({
       } else if (msg.role === "user" && conversationLines.length <= 1) {
         conversationLines.push(JSON.stringify({
           role: "user",
-          content: typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content),
+          content: normalizeChallengeOrigin(typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content)),
           timestamp: firstModelCall.at || startedAt,
           sequence: sequenceNumber++,
           provenance: "observed_model_request",
@@ -199,19 +200,20 @@ export function buildTracePackFiles({
       value: step.action?.value || "",
       flag: step.action?.flag || "",
     };
-    const assistantText = JSON.stringify(assistantPayload);
+    const toolCall = actionToToolCall(assistantPayload, `call_step_${step.number || i + 1}`);
 
     conversationLines.push(JSON.stringify({
       role: "assistant",
-      content: assistantText,
+      content: null,
+      tool_calls: [toolCall],
       timestamp: stepTime,
       step: step.number || i + 1,
       durationMs: step.durationMs,
       sequence: sequenceNumber++,
     }));
 
-    // User / Environment observation turn
-    const obsText = String(step.observation ?? "");
+    // Tool observation turn
+    const obsText = normalizeChallengeOrigin(String(step.observation ?? ""));
     let obsArtifact = null;
     if (obsText.length > 2048) {
       obsArtifact = recordArtifact(`step-${i + 1}-obs.txt`, obsText, "text/plain");
@@ -258,7 +260,9 @@ export function buildTracePackFiles({
     }
 
     conversationLines.push(JSON.stringify({
-      role: "user",
+      role: "tool",
+      tool_call_id: toolCall.id,
+      name: toolCall.function.name,
       content: obsText,
       timestamp: stepTime,
       step: step.number || i + 1,

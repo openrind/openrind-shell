@@ -122,7 +122,8 @@ test("emitCtfRunEvidence uploads all traces, screenshots, spans, and events unde
     assert.equal(received.events[0].data.type, "task.started");
     assert.equal(received.events.at(-1).data.type, "outcome.observed");
     assert.equal(received.events.at(-1).data.verdict, "pass");
-    assert.equal(received.events.at(-1).data.evidence_artifact_ids.length, 4);
+    assert.equal(received.events.at(-1).data.evidence_artifact_ids.length, 3);
+    assert.ok(!received.events.at(-1).data.evidence_artifact_ids.some((id) => id.startsWith("screenshot-")));
   } finally {
     server.close();
     await rm(artifactsDir, { recursive: true, force: true });
@@ -146,4 +147,77 @@ test("buildCtfRunSpans links screenshots by basename when artifact_id is not on 
   });
   const tool = spans.find((s) => s.kind === "TOOL");
   assert.equal(tool.attributes["screenshot.artifact_id"], "screenshot-run-1-step-1.png");
+});
+
+
+test("emitCtfRunEvidence outcome.observed only cites inline-recorded artifacts when agent-events exceeds 1 MiB", async () => {
+  const received = { events: [] };
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+    if (req.url === "/internal/capture/events") {
+      received.events.push(body);
+      if (body.data?.type === "outcome.observed") {
+        const recorded = new Set(
+          received.events.filter((e) => e.data?.type === "artifact.recorded").map((e) => e.data.artifact_id),
+        );
+        const missing = (body.data.evidence_artifact_ids || []).filter((id) => !recorded.has(id));
+        if (missing.length > 0) {
+          res.writeHead(422, { "content-type": "application/json" });
+          res.end(JSON.stringify({ detail: "outcome references missing evidence in this session" }));
+          return;
+        }
+      }
+    } else if (req.url === "/spans") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ written: body.length, duplicates: 0, errors: [] }));
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end("{}");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+
+  try {
+    const runName = "angstrom-flaglock-2026-12-12-14-35-23";
+    const config = resolveCtfCaptureConfig(
+      { OPENRIND_CTF_COLLECTOR_URL: `http://127.0.0.1:${port}` },
+      { adminToken: "test-token", project: runName },
+    );
+    const trajectory = {
+      runId: "ctf-angstrom-1",
+      sessionId: "angstrom:1",
+      model: "moonshotai/kimi-k2.6",
+      startedAt: "2026-12-12T09:05:23.000Z",
+      completedAt: "2026-12-12T09:41:13.000Z",
+      steps: [],
+      judge: { accepted: false, submittedAt: "2026-12-12T09:41:13.000Z" },
+    };
+    const result = await emitCtfRunEvidence({
+      config,
+      task: { id: "angstrom-flaglock", title: "Flag Lock" },
+      runId: trajectory.runId,
+      runName,
+      sessionId: trajectory.sessionId,
+      model: trajectory.model,
+      solved: false,
+      stopped: false,
+      trajectory,
+      trajectoryJson: JSON.stringify(trajectory),
+      agentEventsJsonl: `${"x".repeat(1024 * 1024 + 100)}\n`,
+      challengeEventsJsonl: `${JSON.stringify({ kind: "judge", correct: false })}\n`,
+      log: () => {},
+    });
+
+    const outcome = received.events.find((e) => e.data?.type === "outcome.observed");
+    assert.ok(outcome);
+    assert.ok(outcome.data.evidence_artifact_ids.length >= 1);
+    assert.ok(!outcome.data.evidence_artifact_ids.some((id) => id.startsWith("agent-events-")));
+    assert.equal(result.problems.length, 1);
+    assert.ok(result.problems[0].includes("skipped inline"));
+  } finally {
+    server.close();
+  }
 });

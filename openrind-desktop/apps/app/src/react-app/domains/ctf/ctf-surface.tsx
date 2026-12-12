@@ -16,13 +16,14 @@ import {
 import type { CtfTask } from "./ctf-task-sidebar";
 
 const OPENROUTER_PRESETS = [
+  { id: "qwen/qwen3.5-9b", label: "Qwen 3.5 9B (Trainable)" },
+  { id: "openai/gpt-oss-20b", label: "GPT-OSS 20B (Trainable)" },
   { id: "openrouter/free", label: "OpenRouter (Free Auto-Router)" },
   { id: "google/gemma-4-31b-it:free", label: "Gemma 4 31B (Free)" },
   { id: "cohere/north-mini-code:free", label: "North Mini Code (Free)" },
   { id: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", label: "Nemotron 3 Nano (Free)" },
   { id: "poolside/laguna-s-2.1:free", label: "Laguna S 2.1 (Free)" },
-  { id: "moonshotai/kimi-k2.5", label: "Kimi K2.5 (Near-Free)" },
-  { id: "qwen/qwen3-coder-flash", label: "Qwen Coder Flash (Near-Free)" },
+  { id: "moonshotai/kimi-k2.6", label: "Kimi K2.6 (Near-Free)" },
   { id: "deepseek/deepseek-chat", label: "DeepSeek V3 (Near-Free)" },
   { id: "openai/gpt-4o-mini", label: "GPT-4o Mini" },
   { id: "openai/gpt-4o", label: "GPT-4o" },
