@@ -812,10 +812,13 @@ async function callLlmInference({
     });
 
     const data = await res.json();
+    let toolsUnsupported = false;
     if (!res.ok) {
       const errMsg = data?.error?.message || `Anthropic API error ${res.status}`;
       if (useNativeTools && _toolsUnsupportedError(errMsg)) {
-        return callLlmInference({ apiKey, isAnthropic, model, history, signal, useNativeTools: false });
+        toolsUnsupported = true;
+        const fallback = await callLlmInference({ apiKey, isAnthropic, model, history, signal, useNativeTools: false });
+        return { ...fallback, toolsUnsupported: true };
       }
       throw new Error(errMsg);
     }
@@ -835,6 +838,7 @@ async function callLlmInference({
         ? { role: "assistant", content: text || null, tool_calls: openAiTools }
         : { role: "assistant", content: text },
       usedNativeTools: openAiTools.length > 0,
+      toolsUnsupported,
       rawRequest: { model, messages: anthropicMessages, system: systemPrompt, ...(useNativeTools ? { tools: CTF_TOOLS } : {}) },
       rawResponse: data,
     };
@@ -883,6 +887,7 @@ async function callLlmInference({
     });
 
     let activeNative = useNativeTools;
+    let toolsUnsupported = false;
     let res = await send({
       model,
       messages: history,
@@ -898,6 +903,7 @@ async function callLlmInference({
       const errMsg = String(data.error.message || "");
       if (_toolsUnsupportedError(errMsg)) {
         activeNative = false;
+        toolsUnsupported = true;
         res = await send({
           model,
           messages: history,
@@ -935,7 +941,6 @@ async function callLlmInference({
                        "";
     const extractedText = typeof rawContent === "string" ? rawContent : JSON.stringify(rawContent);
     if (!extractedText && nativeCalls.length === 0) throw new Error(data?.error?.message || "No model response content");
-    const requestMessages = activeNative ? history : history;
     return {
       text: extractedText,
       toolCalls: nativeCalls,
@@ -943,9 +948,10 @@ async function callLlmInference({
         ? { role: "assistant", content: choice.message.content || null, tool_calls: nativeCalls }
         : { role: "assistant", content: extractedText },
       usedNativeTools: nativeCalls.length > 0,
+      toolsUnsupported,
       rawRequest: {
         model,
-        messages: requestMessages,
+        messages: history,
         temperature: 0,
         max_tokens: tokenLimit,
         ...(activeNative ? { tools: CTF_TOOLS, tool_choice: "auto" } : {}),
@@ -1964,12 +1970,14 @@ Keep thoughts concise (1-2 sentences).`,
                 });
               }
 
+              if (inferRes.toolsUnsupported) {
+                sessionUsesNativeTools = false;
+              }
               if (inferRes.usedNativeTools && inferRes.toolCalls.length > 0) {
                 modelToolCall = inferRes.toolCalls[0];
                 modelAssistantMessage = inferRes.assistantMessage;
                 modelAction = toolCallToAction(modelToolCall);
               } else {
-                if (sessionUsesNativeTools) sessionUsesNativeTools = false;
                 modelAction = extractActionJson(rawContent);
               }
               if (modelAction && typeof modelAction === "object") {
@@ -1997,7 +2005,9 @@ Keep thoughts concise (1-2 sentences).`,
               if (attempt < MAX_INFERENCE_ATTEMPTS) {
                 history.push({
                   role: "user",
-                  content: `Your previous response could not be parsed (${errMsg}). Please respond with ONLY a valid, compact JSON object matching the required schema: {"thought": "...", "tool": "browser", "action": "open", "selector": "", "value": "...", "flag": ""}.`,
+                  content: sessionUsesNativeTools
+                    ? `Your previous response did not call a tool (${errMsg}). Call the browser or submit tool now with valid arguments.`
+                    : `Your previous response could not be parsed (${errMsg}). Please respond with ONLY a valid, compact JSON object matching the required schema: {"thought": "...", "tool": "browser", "action": "open", "selector": "", "value": "...", "flag": ""}.`,
                 });
                 await new Promise((r) => setTimeout(r, 1000));
               } else {

@@ -685,8 +685,21 @@ export async function emitCtfRunEvidence({
     },
   });
 
+  const captureGaps = uploads
+    .filter((u) => !u.binary && Buffer.byteLength(String(u.content ?? ""), "utf8") > MAX_INLINE_ARTIFACT_BYTES)
+    .map((u) => `${u.name} exceeds 1 MiB inline limit; stored in /artifacts only`);
+  await sendEvent({
+    eventId: sanitizeIdentifier(`evt-${attemptId}-session-closed`, `evt-${Date.now()}-closed`),
+    data: {
+      type: "session.closed",
+      reason: stopped ? "cancelled" : accepted ? "completed" : "failed",
+      expected_request_ids: [],
+      capture_gaps: captureGaps,
+    },
+  });
+
   if (problems.length === 0) {
-    log(`[CTF evidence] project ${config.project}: recorded ${events.length} events, ${spansWritten} spans, ${artifactsUploaded} artifacts (verdict: ${verdict})`);
+    log(`[CTF evidence] project ${config.project}: recorded ${events.length + 2} events, ${spansWritten} spans, ${artifactsUploaded} artifacts (verdict: ${verdict})`);
   }
   return {
     emitted: true,
