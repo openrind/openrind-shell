@@ -2640,6 +2640,8 @@ async function handleDesktopInvoke(event, command, ...args) {
       });
     case "ctfStopTask":
       return ctfService.stopTask();
+    case "ctfGetRunStatus":
+      return ctfService.getRunStatus();
     case "ctfGetTrace":
       return ctfService.getTrace(args[0]);
     case "ctfUploadTrace":

@@ -52,10 +52,10 @@ export const ANTHROPIC_CTF_TOOLS = CTF_TOOLS.map((tool) => ({
 
 const LOOPBACK_ORIGIN = /http:\/\/(?:127\.0\.0\.1|localhost):\d+/g;
 
-export function resolveChallengeUrl(rawValue, hostPort) {
+export function resolveChallengeUrl(rawValue, hostPort, aliasOrigins = []) {
   const value = String(rawValue || "").trim();
   if (!value) return value;
-  for (const origin of [CHALLENGE_ORIGIN, "https://challenge.local"]) {
+  for (const origin of [CHALLENGE_ORIGIN, "https://challenge.local", ...aliasOrigins]) {
     if (value === origin || value.startsWith(`${origin}/`)) {
       return `http://127.0.0.1:${hostPort}${value.slice(origin.length) || "/"}`;
     }

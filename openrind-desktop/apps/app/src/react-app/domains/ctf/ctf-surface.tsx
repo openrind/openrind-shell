@@ -39,6 +39,14 @@ const ANTHROPIC_PRESETS = [
   { id: "custom", label: "Custom..." },
 ];
 
+const TINKER_PRESETS = [
+  { id: "Qwen/Qwen3.5-9B", label: "Qwen 3.5 9B (Tinker Base)" },
+  { id: "moonshotai/Kimi-K2.6", label: "Kimi K2.6 (Tinker Base)" },
+  { id: "custom-tinker", label: "Trained LoRA (sampler_path)..." },
+];
+
+const TINKER_PATH_STORAGE_KEY = "openrind.ctf.tinkerSamplerPath";
+
 export type CtfStep = {
   number: number;
   totalSteps?: number;
@@ -62,13 +70,21 @@ export type CtfSurfaceProps = {
 export function CtfSurface(props: CtfSurfaceProps) {
   const { task } = props;
 
-  const [providerType, setProviderType] = useState<"anthropic" | "openrouter">("openrouter");
+  const [providerType, setProviderType] = useState<"anthropic" | "openrouter" | "tinker">("openrouter");
   const [selectedModelPreset, setSelectedModelPreset] = useState("deepseek/deepseek-chat");
   const [customModelText, setCustomModelText] = useState("");
+  const [customTinkerPath, setCustomTinkerPath] = useState(() => {
+    try {
+      return window.localStorage.getItem(TINKER_PATH_STORAGE_KEY) || "";
+    } catch {
+      return "";
+    }
+  });
   const [maxSteps, setMaxSteps] = useState(50);
 
   const [isBuilding, setIsBuilding] = useState(false);
   const [isRunning, setIsRunning] = useState(false);
+  const [isStopping, setIsStopping] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [steps, setSteps] = useState<CtfStep[]>([]);
   const [solvedFlag, setSolvedFlag] = useState<string | null>(null);
@@ -85,9 +101,13 @@ export function CtfSurface(props: CtfSurfaceProps) {
   const stepsEndRef = useRef<HTMLDivElement | null>(null);
 
   const activeModel =
-    selectedModelPreset === "custom" && customModelText.trim()
-      ? customModelText.trim()
-      : selectedModelPreset;
+    providerType === "tinker"
+      ? selectedModelPreset === "custom-tinker"
+        ? customTinkerPath.trim()
+        : selectedModelPreset
+      : selectedModelPreset === "custom" && customModelText.trim()
+        ? customModelText.trim()
+        : selectedModelPreset;
 
   useEffect(() => {
     if (!task) return;
@@ -164,6 +184,31 @@ export function CtfSurface(props: CtfSurfaceProps) {
     void checkProvider();
   }, [task?.id]);
 
+  const onRefreshTasksRef = useRef(props.onRefreshTasks);
+  onRefreshTasksRef.current = props.onRefreshTasks;
+
+  const applyRunResult = (res: any) => {
+    setIsRunning(false);
+    setIsStopping(false);
+    if (res?.solved) {
+      setIsSolved(true);
+      setSolvedFlag(res.flag);
+    }
+    if (res?.trajectory) {
+      setRawTrajectory(res.trajectory);
+      const runLabel = res.trajectory.runName || res.trajectory.runId;
+      const upload = res.trajectory.upload;
+      if (upload?.status === "uploaded") {
+        setHarborNotice(`Saved run ${runLabel} and uploaded ${upload.spansWritten} spans + ${upload.artifactsUploaded} artifacts to Haloop project ${upload.project}.`);
+      } else if (upload?.status === "partial" || upload?.status === "failed") {
+        setHarborNotice(`Saved run ${runLabel} locally. Haloop upload ${upload.status}; use Export → Upload to Haloop to retry.`);
+      } else if (runLabel) {
+        setHarborNotice(`Saved run ${runLabel} locally under ctf-traces/${runLabel}.`);
+      }
+    }
+    onRefreshTasksRef.current?.();
+  };
+
   useEffect(() => {
     const electron = (window as any).__OPENRIND_DESKTOP_ELECTRON__;
     if (!electron?.ctf) return;
@@ -178,24 +223,7 @@ export function CtfSurface(props: CtfSurfaceProps) {
     });
 
     const unsubComplete = electron.ctf.onComplete?.((res: any) => {
-      setIsRunning(false);
-      if (res?.solved) {
-        setIsSolved(true);
-        setSolvedFlag(res.flag);
-      }
-      if (res?.trajectory) {
-        setRawTrajectory(res.trajectory);
-        const runLabel = res.trajectory.runName || res.trajectory.runId;
-        const upload = res.trajectory.upload;
-        if (upload?.status === "uploaded") {
-          setHarborNotice(`Saved run ${runLabel} and uploaded ${upload.spansWritten} spans + ${upload.artifactsUploaded} artifacts to Haloop project ${upload.project}.`);
-        } else if (upload?.status === "partial" || upload?.status === "failed") {
-          setHarborNotice(`Saved run ${runLabel} locally. Haloop upload ${upload.status}; use Export → Upload to Haloop to retry.`);
-        } else if (runLabel) {
-          setHarborNotice(`Saved run ${runLabel} locally under ctf-traces/${runLabel}.`);
-        }
-      }
-      props.onRefreshTasks?.();
+      applyRunResult(res);
     });
 
     return () => {
@@ -203,11 +231,55 @@ export function CtfSurface(props: CtfSurfaceProps) {
       unsubStatus?.();
       unsubComplete?.();
     };
-  }, [props.onRefreshTasks]);
+  }, []);
+
+  useEffect(() => {
+    const invoke = (window as any).__OPENRIND_DESKTOP_ELECTRON__?.invokeDesktop;
+    if (!invoke) return;
+    let cancelled = false;
+
+    const syncStatus = async () => {
+      try {
+        const status = await invoke("ctfGetRunStatus");
+        if (cancelled || !status) return;
+        if (status.running) {
+          setIsRunning(true);
+          setIsStopping(Boolean(status.stopping));
+          if (status.message) setStatusMessage(status.message);
+        } else {
+          setIsRunning(false);
+          setIsStopping(false);
+        }
+      } catch {}
+    };
+
+    void syncStatus();
+    const interval = isRunning ? window.setInterval(syncStatus, 2000) : null;
+    return () => {
+      cancelled = true;
+      if (interval !== null) window.clearInterval(interval);
+    };
+  }, [isRunning]);
+
+  const handleProviderChange = (next: "anthropic" | "openrouter" | "tinker") => {
+    setProviderType(next);
+    if (next === "anthropic") {
+      setSelectedModelPreset("claude-3-7-sonnet-20250219");
+    } else if (next === "tinker") {
+      setSelectedModelPreset(customTinkerPath.trim() ? "custom-tinker" : "Qwen/Qwen3.5-9B");
+    } else {
+      setSelectedModelPreset("deepseek/deepseek-chat");
+    }
+  };
 
   const handleRunTask = async () => {
     if (!task || isRunning) return;
+    if (providerType === "tinker" && !activeModel) {
+      setStatusMessage("Paste a Tinker sampler_path (tinker://.../sampler_weights/...) or choose a Tinker base model.");
+      return;
+    }
     setIsRunning(true);
+    setIsStopping(false);
     setSteps([]);
     setSolvedFlag(null);
     setIsSolved(false);
@@ -218,24 +290,30 @@ export function CtfSurface(props: CtfSurfaceProps) {
       const invoke = (window as any).__OPENRIND_DESKTOP_ELECTRON__?.invokeDesktop;
       if (!invoke) throw new Error("Desktop bridge unavailable");
 
-      await invoke("ctfRunTask", {
+      const result = await invoke("ctfRunTask", {
         taskId: task.id,
         model: activeModel,
         maxSteps,
+        provider: providerType,
       });
+      applyRunResult(result);
     } catch (err: any) {
       setStatusMessage(`Error: ${err?.message || String(err)}`);
       setIsRunning(false);
+      setIsStopping(false);
     }
   };
 
   const handleStopTask = async () => {
+    if (!isRunning || isStopping) return;
+    setIsStopping(true);
+    setStatusMessage("Stopping agent and saving traces...");
     try {
       const invoke = (window as any).__OPENRIND_DESKTOP_ELECTRON__?.invokeDesktop;
       if (invoke) await invoke("ctfStopTask");
-    } catch {}
-    setIsRunning(false);
-    setStatusMessage("Stopped by user.");
+    } catch {
+      setIsStopping(false);
+    }
   };
 
   useEffect(() => {
@@ -340,21 +418,37 @@ export function CtfSurface(props: CtfSurfaceProps) {
 
         {/* Action Controls */}
         <div className="flex items-center gap-2 shrink-0">
-          {/* Model Selector */}
+          {/* Provider + Model Selector */}
           <div className="flex items-center gap-1">
+            <select
+              className="h-8 rounded-lg border border-dls-border bg-dls-hover px-2 text-[12px] text-gray-12 focus:outline-none"
+              value={providerType}
+              onChange={(e) => handleProviderChange(e.target.value as "anthropic" | "openrouter" | "tinker")}
+              disabled={isRunning}
+              title="Inference provider"
+            >
+              <option value="openrouter">OpenRouter</option>
+              <option value="anthropic">Anthropic</option>
+              <option value="tinker">Tinker (Base / LoRA)</option>
+            </select>
             <select
               className="h-8 rounded-lg border border-dls-border bg-dls-hover px-2 text-[12px] text-gray-12 focus:outline-none"
               value={selectedModelPreset}
               onChange={(e) => setSelectedModelPreset(e.target.value)}
               disabled={isRunning}
             >
-              {(providerType === "anthropic" ? ANTHROPIC_PRESETS : OPENROUTER_PRESETS).map((m) => (
+              {(providerType === "anthropic"
+                ? ANTHROPIC_PRESETS
+                : providerType === "tinker"
+                  ? TINKER_PRESETS
+                  : OPENROUTER_PRESETS
+              ).map((m) => (
                 <option key={m.id} value={m.id}>
                   {m.label}
                 </option>
               ))}
             </select>
-            {selectedModelPreset === "custom" ? (
+            {providerType !== "tinker" && selectedModelPreset === "custom" ? (
               <input
                 type="text"
                 placeholder="Model ID..."
@@ -385,10 +479,11 @@ export function CtfSurface(props: CtfSurfaceProps) {
             <button
               type="button"
               onClick={handleStopTask}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-red-9 px-3 text-[12px] font-medium text-white transition-colors hover:bg-red-10"
+              disabled={isStopping}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-red-9 px-3 text-[12px] font-medium text-white transition-colors hover:bg-red-10 disabled:cursor-wait disabled:opacity-80"
             >
-              <Square size={12} fill="currentColor" />
-              <span>Stop</span>
+              {isStopping ? <Loader2 size={12} className="animate-spin" /> : <Square size={12} fill="currentColor" />}
+              <span>{isStopping ? "Stopping..." : "Stop"}</span>
             </button>
           ) : isBuilding ? (
             <button
@@ -492,6 +587,31 @@ export function CtfSurface(props: CtfSurfaceProps) {
           </div>
         </div>
       </header>
+
+      {providerType === "tinker" && selectedModelPreset === "custom-tinker" ? (
+        <div className="shrink-0 space-y-1 border-b border-dls-border bg-dls-hover/20 px-5 py-2.5">
+          <div className="flex items-center gap-2">
+            <span className="w-28 shrink-0 text-[11px] font-medium text-gray-10">LoRA endpoint</span>
+            <input
+              type="text"
+              placeholder="tinker://<run-id>:train:0/sampler_weights/final"
+              value={customTinkerPath}
+              onChange={(e) => {
+                const value = e.target.value;
+                setCustomTinkerPath(value);
+                try {
+                  window.localStorage.setItem(TINKER_PATH_STORAGE_KEY, value);
+                } catch {}
+              }}
+              disabled={isRunning}
+              className="h-8 flex-1 rounded-lg border border-dls-border bg-dls-surface px-2.5 font-mono text-[11px] text-gray-12 focus:outline-none"
+            />
+          </div>
+          <div className="text-[10px] text-gray-10">
+            Uses TINKER_API_KEY from Settings → Environment and calls Tinker's OpenAI-compatible endpoint directly.
+          </div>
+        </div>
+      ) : null}
 
       {/* Main Surface */}
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-6 py-4 space-y-4">
