@@ -2622,6 +2622,8 @@ async function handleDesktopInvoke(event, command, ...args) {
       return ctfService.listTasks();
     case "ctfGetProviderInfo":
       return ctfService.getProviderInfo();
+    case "ctfListOpsdModels":
+      return ctfService.listOpsdModels();
     case "ctfImportTask":
       return ctfService.importTask(args[0]);
     case "ctfInspectFolder":

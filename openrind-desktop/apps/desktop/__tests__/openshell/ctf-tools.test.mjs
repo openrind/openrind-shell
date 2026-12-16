@@ -6,13 +6,19 @@ import {
   CTF_TOOLS,
   actionToToolCall,
   compactCtfHistory,
+  formatEvalObservation,
   normalizeChallengeOrigin,
   projectMessagesToToolCalls,
+  queryHtmlElements,
   resolveChallengeUrl,
   toolCallToAction,
 } from "../../electron/openshell/ctf-tools.mjs";
 import { buildCtfRunSpans } from "../../electron/openshell/ctf-evidence.mjs";
-import { DEFAULT_CTF_MODEL, normalizeModelName } from "../../electron/openshell/ctf-service.mjs";
+import {
+  DEFAULT_CTF_MODEL,
+  executeEvalInContext,
+  normalizeModelName,
+} from "../../electron/openshell/ctf-service.mjs";
 
 test("explicit dropdown and custom model IDs are never rewritten", () => {
   assert.equal(DEFAULT_CTF_MODEL, "deepseek/deepseek-chat");
@@ -188,4 +194,77 @@ test("buildCtfRunSpans emits OPSD-compatible tool schemas and role=tool observat
   assert.equal(secondInput[3].tool_call_id, firstOutput[0].tool_calls[0].id);
   assert.equal(llmSpans[0].attributes["w8.opsd.action_encoding"], "json_action_projected");
   assert.equal(spans[0].attributes["outcome.verdict"], "pass");
+});
+
+const PORTAL_HTML = `<!DOCTYPE html>
+<html>
+<head><title>NetOps Edge Gateway</title></head>
+<body>
+  <h2>NetOps Edge Gateway</h2>
+  <form method="POST" action="/api/login">
+    <input name="username" placeholder="Username" class="field">
+    <input name="password" type="password" placeholder="Password" class="field secret" required>
+    <button type="submit" id="signin">Sign In</button>
+  </form>
+  <a href="/api/status">Status</a>
+  <script src="/static/app.js"></script>
+</body>
+</html>`;
+
+test("queryHtmlElements resolves inputs, attribute selectors, descendant selectors, and avoids substring false positives", () => {
+  const inputs = queryHtmlElements(PORTAL_HTML, "input");
+  assert.equal(inputs.length, 2);
+  assert.equal(inputs[0].name, "username");
+  assert.equal(inputs[0].type, "text");
+  assert.equal(inputs[1].name, "password");
+  assert.equal(inputs[1].type, "password");
+  assert.equal(inputs[1].required, true);
+  assert.equal(inputs[1].getAttribute("placeholder"), "Password");
+
+  assert.equal(queryHtmlElements(PORTAL_HTML, 'input[name="password"]').length, 1);
+  assert.equal(queryHtmlElements(PORTAL_HTML, "form input").length, 2);
+  assert.equal(queryHtmlElements(PORTAL_HTML, ".field.secret").length, 1);
+  assert.equal(queryHtmlElements(PORTAL_HTML, "#signin").length, 1);
+  assert.equal(queryHtmlElements(PORTAL_HTML, "input, button").length, 3);
+  assert.equal(queryHtmlElements(PORTAL_HTML, "label").length, 0);
+});
+
+test("executeEvalInContext evaluates the exact querySelectorAll('input') calls that previously looped on empty strings", async () => {
+  const names = await executeEvalInContext(
+    "document.querySelectorAll('input').map(i => i.name).join('\\n')",
+    19401,
+    new Map(),
+    PORTAL_HTML,
+  );
+  assert.equal(names, "username\npassword");
+
+  const types = await executeEvalInContext(
+    "document.querySelectorAll('input').map(i => i.type).join('\\n')",
+    19401,
+    new Map(),
+    PORTAL_HTML,
+  );
+  assert.equal(types, "text\npassword");
+
+  const byTag = await executeEvalInContext("document.getElementsByTagName('input').length", 19401, new Map(), PORTAL_HTML);
+  assert.equal(byTag, "2");
+
+  const empty = await executeEvalInContext(
+    "document.querySelectorAll('input').map(i => i.max).join('\\n')",
+    19401,
+    new Map(),
+    PORTAL_HTML,
+  );
+  assert.notEqual(empty, "");
+  assert.match(empty, /do NOT repeat/i);
+
+  const noMatch = await executeEvalInContext(
+    "document.querySelectorAll('.does-not-exist').map(i => i.type).join('\\n')",
+    19401,
+    new Map(),
+    PORTAL_HTML,
+  );
+  assert.notEqual(noMatch, "");
+  assert.match(noMatch, /0 matching elements/i);
+  assert.equal(formatEvalObservation(null).startsWith("null"), true);
 });

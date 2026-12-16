@@ -267,3 +267,143 @@ export function compactCtfHistory(history, maxChars = 14000, keepRecent = 6) {
   }
   return { compacted: changed, history: changed ? compacted : history };
 }
+
+const VOID_HTML_TAGS = new Set([
+  "area", "base", "br", "col", "embed", "hr", "img", "input",
+  "link", "meta", "param", "source", "track", "wbr",
+]);
+
+function matchesCompoundSelector(el, compound) {
+  let rest = String(compound || "").trim();
+  if (!rest) return false;
+  const tagMatch = rest.match(/^[a-zA-Z][a-zA-Z0-9-]*|^\*/);
+  if (tagMatch) {
+    const tag = tagMatch[0].toUpperCase();
+    if (tag !== "*" && el.tagName !== tag) return false;
+    rest = rest.slice(tagMatch[0].length);
+  }
+  const partRe = /(#[-a-zA-Z0-9_]+|\.[-a-zA-Z0-9_]+|\[[^\]]+\])/g;
+  let matchedAny = false;
+  let part;
+  while ((part = partRe.exec(rest)) !== null) {
+    matchedAny = true;
+    const token = part[0];
+    if (token.startsWith("#")) {
+      if (el.id !== token.slice(1)) return false;
+    } else if (token.startsWith(".")) {
+      const cls = token.slice(1);
+      if (!String(el.className || "").split(/\s+/).includes(cls)) return false;
+    } else {
+      const attrMatch = token.slice(1, -1).match(/^([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*(?:=\s*(?:"([^"]*)"|'([^']*)'|([^\]]+)))?$/);
+      if (!attrMatch) return false;
+      const name = attrMatch[1].toLowerCase();
+      const actual = el.getAttribute(name);
+      if (actual === null) return false;
+      if (attrMatch[2] !== undefined || attrMatch[3] !== undefined || attrMatch[4] !== undefined) {
+        const expected = attrMatch[2] ?? attrMatch[3] ?? attrMatch[4].trim();
+        if (actual !== expected) return false;
+      }
+    }
+  }
+  return matchedAny || Boolean(tagMatch);
+}
+
+export function parseHtmlElements(html) {
+  const source = String(html || "");
+  const elements = [];
+  const stack = [];
+  const tokenRe = /<\/?([a-zA-Z][a-zA-Z0-9-]*)((?:"[^"]*"|'[^']*'|[^'">])*)>/g;
+  const attrRe = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  let match;
+  while ((match = tokenRe.exec(source)) !== null) {
+    const full = match[0];
+    const tag = match[1].toLowerCase();
+    if (full.startsWith("</")) {
+      for (let i = stack.length - 1; i >= 0; i--) {
+        if (stack[i].tag === tag) {
+          const entry = stack[i];
+          entry.el.textContent = source.slice(entry.contentStart, match.index).replace(/<[^>]*>/g, "").trim();
+          entry.el.innerHTML = source.slice(entry.contentStart, match.index);
+          entry.el.outerHTML = source.slice(entry.start, match.index + full.length);
+          stack.length = i;
+          break;
+        }
+      }
+      continue;
+    }
+    const attrText = match[2] || "";
+    const attrs = {};
+    let attrMatch;
+    attrRe.lastIndex = 0;
+    while ((attrMatch = attrRe.exec(attrText)) !== null) {
+      attrs[attrMatch[1].toLowerCase()] = attrMatch[2] ?? attrMatch[3] ?? attrMatch[4] ?? "";
+    }
+    const el = {
+      tagName: tag.toUpperCase(),
+      ...attrs,
+      type: attrs.type ?? (tag === "input" ? "text" : undefined),
+      className: attrs.class ?? "",
+      disabled: "disabled" in attrs,
+      readOnly: "readonly" in attrs,
+      required: "required" in attrs,
+      checked: "checked" in attrs,
+      textContent: "",
+      innerHTML: "",
+      outerHTML: full,
+      getAttribute(name) {
+        const key = String(name || "").toLowerCase();
+        return Object.prototype.hasOwnProperty.call(attrs, key) ? attrs[key] : null;
+      },
+      hasAttribute(name) {
+        return Object.prototype.hasOwnProperty.call(attrs, String(name || "").toLowerCase());
+      },
+      click() {},
+      _ancestors: stack.map((s) => s.el),
+    };
+    elements.push(el);
+    if (!VOID_HTML_TAGS.has(tag) && !/\/\s*$/.test(attrText)) {
+      stack.push({ tag, el, start: match.index, contentStart: tokenRe.lastIndex });
+    }
+  }
+  return elements;
+}
+
+export function queryHtmlElements(html, selector) {
+  const elements = parseHtmlElements(html);
+  const branches = String(selector || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (branches.length === 0) return [];
+  const matched = new Set();
+  for (const branch of branches) {
+    const parts = branch.split(/\s+/).filter(Boolean);
+    const last = parts[parts.length - 1];
+    for (const el of elements) {
+      if (!matchesCompoundSelector(el, last)) continue;
+      if (parts.length > 1) {
+        const ancestorTags = parts.slice(0, -1).map((p) => p.toUpperCase());
+        const elAncestors = (el._ancestors || []).map((a) => a.tagName);
+        if (!ancestorTags.every((t) => elAncestors.includes(t))) continue;
+      }
+      matched.add(el);
+    }
+  }
+  return elements.filter((el) => matched.has(el));
+}
+
+export function formatEvalObservation(value) {
+  if (value === undefined) {
+    return "undefined (expression returned no value; do NOT repeat the same query — inspect document.documentElement.outerHTML or call fetch() directly)";
+  }
+  if (value === null) {
+    return "null (no matching element; do NOT repeat the same query — inspect document.documentElement.outerHTML or call fetch() directly)";
+  }
+  if (Array.isArray(value) && value.length === 0) {
+    return "[] (0 matching elements in the current page DOM; do NOT poll this query — the page is already loaded. Use fetch() to call the API directly or inspect document.documentElement.outerHTML)";
+  }
+  if (typeof value === "string" && value.trim().length === 0) {
+    return `[empty result (${JSON.stringify(value)} — 0 matching elements or empty values in the current page DOM); the page IS loaded — do NOT repeat this query. Inspect document.documentElement.outerHTML or call fetch() directly]`;
+  }
+  return typeof value === "object" ? JSON.stringify(value) : String(value);
+}

@@ -41,7 +41,7 @@ async function getSafeStorage() {
   return safeStorage;
 }
 
-/** @typedef {"databaseUrl" | "anthropicApiKey" | "openRouterApiKey" | "codexApiKey" | "openaiApiKey" | "tinkerApiKey" | "openrindGatewayApiKey" | "elevenLabsApiKey" | "haloopGatewayUrl" | "w8AdminToken" | "w8CaptureProducerToken"} CredentialKey */
+/** @typedef {"databaseUrl" | "anthropicApiKey" | "openRouterApiKey" | "codexApiKey" | "openaiApiKey" | "openrindGatewayApiKey" | "elevenLabsApiKey" | "haloopGatewayUrl" | "w8AdminToken" | "w8CaptureProducerToken"} CredentialKey */
 
 const CREDENTIAL_KEYS = /** @type {const} */ ([
   "databaseUrl",
@@ -49,9 +49,6 @@ const CREDENTIAL_KEYS = /** @type {const} */ ([
   "openRouterApiKey",
   "codexApiKey",
   "openaiApiKey",
-  // Thinking Machines Tinker key — optional, used by the CTF Tinker provider
-  // to sample trained LoRA checkpoints (tinker://.../sampler_weights/...).
-  "tinkerApiKey",
   "openrindGatewayApiKey",
   // ElevenLabs Scribe API key — optional, used for voice dictation
   // in the composer and sandbox terminal.

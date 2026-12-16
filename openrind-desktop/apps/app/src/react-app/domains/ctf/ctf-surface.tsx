@@ -39,13 +39,21 @@ const ANTHROPIC_PRESETS = [
   { id: "custom", label: "Custom..." },
 ];
 
-const TINKER_PRESETS = [
-  { id: "Qwen/Qwen3.5-9B", label: "Qwen 3.5 9B (Tinker Base)" },
-  { id: "moonshotai/Kimi-K2.6", label: "Kimi K2.6 (Tinker Base)" },
-  { id: "custom-tinker", label: "Trained LoRA (sampler_path)..." },
-];
+type CtfProvider = "anthropic" | "openrouter" | "haloop-trained";
 
-const TINKER_PATH_STORAGE_KEY = "openrind.ctf.tinkerSamplerPath";
+type OpsdModelOption = {
+  id: string;
+  training_run_id: string;
+  profile: string;
+  base_model: string;
+};
+
+export function normalizeOpsdModelInput(value: string): string | null {
+  const trimmed = String(value || "").trim();
+  if (/^opsd_train_[a-f0-9]{32}$/i.test(trimmed)) return `opsd/${trimmed.toLowerCase()}`;
+  if (/^opsd\/opsd_train_[a-f0-9]{32}$/i.test(trimmed)) return trimmed.toLowerCase();
+  return null;
+}
 
 export type CtfStep = {
   number: number;
@@ -70,16 +78,13 @@ export type CtfSurfaceProps = {
 export function CtfSurface(props: CtfSurfaceProps) {
   const { task } = props;
 
-  const [providerType, setProviderType] = useState<"anthropic" | "openrouter" | "tinker">("openrouter");
+  const [providerType, setProviderType] = useState<CtfProvider>("openrouter");
   const [selectedModelPreset, setSelectedModelPreset] = useState("deepseek/deepseek-chat");
   const [customModelText, setCustomModelText] = useState("");
-  const [customTinkerPath, setCustomTinkerPath] = useState(() => {
-    try {
-      return window.localStorage.getItem(TINKER_PATH_STORAGE_KEY) || "";
-    } catch {
-      return "";
-    }
-  });
+  const [opsdModels, setOpsdModels] = useState<OpsdModelOption[]>([]);
+  const [opsdModelsLoading, setOpsdModelsLoading] = useState(false);
+  const [opsdSearch, setOpsdSearch] = useState("");
+  const [opsdDropdownOpen, setOpsdDropdownOpen] = useState(false);
   const [maxSteps, setMaxSteps] = useState(50);
 
   const [isBuilding, setIsBuilding] = useState(false);
@@ -97,17 +102,63 @@ export function CtfSurface(props: CtfSurfaceProps) {
   const [exportDropdownOpen, setExportDropdownOpen] = useState(false);
   const [exportBusy, setExportBusy] = useState(false);
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
+  const opsdPickerRef = useRef<HTMLDivElement | null>(null);
 
   const stepsEndRef = useRef<HTMLDivElement | null>(null);
 
   const activeModel =
-    providerType === "tinker"
-      ? selectedModelPreset === "custom-tinker"
-        ? customTinkerPath.trim()
-        : selectedModelPreset
-      : selectedModelPreset === "custom" && customModelText.trim()
-        ? customModelText.trim()
-        : selectedModelPreset;
+    providerType !== "haloop-trained" && selectedModelPreset === "custom" && customModelText.trim()
+      ? customModelText.trim()
+      : selectedModelPreset;
+
+  const selectedOpsdModel = opsdModels.find((m) => m.id === selectedModelPreset) || null;
+  const opsdInputDisplay = opsdDropdownOpen
+    ? opsdSearch
+    : selectedOpsdModel
+      ? `${selectedOpsdModel.base_model} · ${selectedOpsdModel.profile} (${selectedOpsdModel.training_run_id.slice(-6)})`
+      : selectedModelPreset || "";
+  const opsdQuery = opsdSearch.trim().toLowerCase();
+  const filteredOpsdModels = opsdModels.filter((m) =>
+    !opsdQuery || `${m.base_model} ${m.profile} ${m.id}`.toLowerCase().includes(opsdQuery),
+  );
+  const customOpsdCandidate = normalizeOpsdModelInput(opsdSearch);
+
+  useEffect(() => {
+    if (!opsdDropdownOpen) return;
+    function handleOpsdClickOutside(e: MouseEvent) {
+      if (opsdPickerRef.current && !opsdPickerRef.current.contains(e.target as Node)) {
+        setOpsdDropdownOpen(false);
+      }
+    }
+    document.addEventListener("mousedown", handleOpsdClickOutside);
+    return () => document.removeEventListener("mousedown", handleOpsdClickOutside);
+  }, [opsdDropdownOpen]);
+
+  const refreshOpsdModels = async () => {
+    const invoke = (window as any).__OPENRIND_DESKTOP_ELECTRON__?.invokeDesktop;
+    if (!invoke) return;
+    setOpsdModelsLoading(true);
+    try {
+      const models = (await invoke("ctfListOpsdModels")) as OpsdModelOption[];
+      const list = Array.isArray(models) ? models : [];
+      setOpsdModels(list);
+      setSelectedModelPreset((prev) => {
+        if (list.some((m) => m.id === prev) || normalizeOpsdModelInput(prev)) return prev;
+        return list[0]?.id || "";
+      });
+    } catch (err: any) {
+      setOpsdModels([]);
+      setSelectedModelPreset((prev) => (normalizeOpsdModelInput(prev) ? prev : ""));
+      setStatusMessage(`Could not load trained OPSD models: ${err?.message || String(err)}`);
+    } finally {
+      setOpsdModelsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (providerType !== "haloop-trained") return;
+    void refreshOpsdModels();
+  }, [providerType]);
 
   useEffect(() => {
     if (!task) return;
@@ -261,12 +312,12 @@ export function CtfSurface(props: CtfSurfaceProps) {
     };
   }, [isRunning]);
 
-  const handleProviderChange = (next: "anthropic" | "openrouter" | "tinker") => {
+  const handleProviderChange = (next: CtfProvider) => {
     setProviderType(next);
     if (next === "anthropic") {
       setSelectedModelPreset("claude-3-7-sonnet-20250219");
-    } else if (next === "tinker") {
-      setSelectedModelPreset(customTinkerPath.trim() ? "custom-tinker" : "Qwen/Qwen3.5-9B");
+    } else if (next === "haloop-trained") {
+      setSelectedModelPreset(opsdModels[0]?.id || "");
     } else {
       setSelectedModelPreset("deepseek/deepseek-chat");
     }
@@ -274,8 +325,8 @@ export function CtfSurface(props: CtfSurfaceProps) {
 
   const handleRunTask = async () => {
     if (!task || isRunning) return;
-    if (providerType === "tinker" && !activeModel) {
-      setStatusMessage("Paste a Tinker sampler_path (tinker://.../sampler_weights/...) or choose a Tinker base model.");
+    if (providerType === "haloop-trained" && !activeModel) {
+      setStatusMessage("No trained OPSD models found on the collector. Complete an OPSD training run first, then click Refresh.");
       return;
     }
     setIsRunning(true);
@@ -423,32 +474,105 @@ export function CtfSurface(props: CtfSurfaceProps) {
             <select
               className="h-8 rounded-lg border border-dls-border bg-dls-hover px-2 text-[12px] text-gray-12 focus:outline-none"
               value={providerType}
-              onChange={(e) => handleProviderChange(e.target.value as "anthropic" | "openrouter" | "tinker")}
+              onChange={(e) => handleProviderChange(e.target.value as CtfProvider)}
               disabled={isRunning}
               title="Inference provider"
             >
               <option value="openrouter">OpenRouter</option>
               <option value="anthropic">Anthropic</option>
-              <option value="tinker">Tinker (Base / LoRA)</option>
+              <option value="haloop-trained">Haloop Trained (OPSD)</option>
             </select>
-            <select
-              className="h-8 rounded-lg border border-dls-border bg-dls-hover px-2 text-[12px] text-gray-12 focus:outline-none"
-              value={selectedModelPreset}
-              onChange={(e) => setSelectedModelPreset(e.target.value)}
-              disabled={isRunning}
-            >
-              {(providerType === "anthropic"
-                ? ANTHROPIC_PRESETS
-                : providerType === "tinker"
-                  ? TINKER_PRESETS
-                  : OPENROUTER_PRESETS
-              ).map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.label}
-                </option>
-              ))}
-            </select>
-            {providerType !== "tinker" && selectedModelPreset === "custom" ? (
+            {providerType === "haloop-trained" ? (
+              <div className="relative" ref={opsdPickerRef}>
+                <input
+                  type="text"
+                  role="combobox"
+                  aria-expanded={opsdDropdownOpen}
+                  aria-label="Search or enter trained OPSD model ID"
+                  placeholder={opsdModelsLoading ? "Loading trained models..." : "Search or paste opsd/opsd_train_..."}
+                  value={opsdInputDisplay}
+                  onFocus={(e) => {
+                    setOpsdSearch("");
+                    setOpsdDropdownOpen(true);
+                    e.target.select();
+                  }}
+                  onChange={(e) => {
+                    setOpsdSearch(e.target.value);
+                    setOpsdDropdownOpen(true);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      if (customOpsdCandidate) {
+                        setSelectedModelPreset(customOpsdCandidate);
+                        setOpsdDropdownOpen(false);
+                      } else if (filteredOpsdModels.length > 0) {
+                        setSelectedModelPreset(filteredOpsdModels[0].id);
+                        setOpsdDropdownOpen(false);
+                      }
+                    } else if (e.key === "Escape") {
+                      setOpsdDropdownOpen(false);
+                    }
+                  }}
+                  disabled={isRunning}
+                  className="h-8 w-80 rounded-lg border border-dls-border bg-dls-hover px-2.5 text-[12px] text-gray-12 focus:outline-none"
+                />
+                {opsdDropdownOpen ? (
+                  <div className="absolute left-0 top-full mt-1.5 w-[26rem] max-h-80 overflow-y-auto rounded-[14px] border border-dls-border bg-dls-surface p-1.5 shadow-[var(--dls-shell-shadow)] z-50 text-[12px]">
+                    {customOpsdCandidate ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedModelPreset(customOpsdCandidate);
+                          setOpsdDropdownOpen(false);
+                        }}
+                        className="w-full rounded-[10px] p-2 text-left hover:bg-dls-hover transition-colors border-b border-dls-border/60 mb-1"
+                      >
+                        <div className="text-[11px] font-medium text-indigo-11">Use custom OPSD model</div>
+                        <div className="font-mono text-[11px] text-dls-text break-all">{customOpsdCandidate}</div>
+                      </button>
+                    ) : null}
+                    {filteredOpsdModels.map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => {
+                          setSelectedModelPreset(m.id);
+                          setOpsdDropdownOpen(false);
+                        }}
+                        className={`w-full rounded-[10px] p-2 text-left hover:bg-dls-hover transition-colors ${
+                          m.id === selectedModelPreset ? "bg-dls-hover" : ""
+                        }`}
+                      >
+                        <div className="font-medium text-dls-text">{m.base_model} · {m.profile}</div>
+                        <div className="font-mono text-[10px] text-dls-secondary break-all">{m.id}</div>
+                      </button>
+                    ))}
+                    {filteredOpsdModels.length === 0 && !customOpsdCandidate ? (
+                      <div className="px-2.5 py-2 text-[11px] text-dls-secondary leading-relaxed">
+                        {opsdModelsLoading
+                          ? "Loading trained models..."
+                          : "No matching models. Paste a full opsd/opsd_train_<32-hex> ID (or bare opsd_train_<32-hex>) and press Enter to use it directly."}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            ) : (
+              <select
+                className="h-8 max-w-64 rounded-lg border border-dls-border bg-dls-hover px-2 text-[12px] text-gray-12 focus:outline-none"
+                value={selectedModelPreset}
+                onChange={(e) => setSelectedModelPreset(e.target.value)}
+                disabled={isRunning}
+              >
+                {(providerType === "anthropic" ? ANTHROPIC_PRESETS : OPENROUTER_PRESETS).map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label}
+                  </option>
+                ))}
+              </select>
+            )}
+            {providerType !== "haloop-trained" && selectedModelPreset === "custom" ? (
               <input
                 type="text"
                 placeholder="Model ID..."
@@ -588,28 +712,20 @@ export function CtfSurface(props: CtfSurfaceProps) {
         </div>
       </header>
 
-      {providerType === "tinker" && selectedModelPreset === "custom-tinker" ? (
-        <div className="shrink-0 space-y-1 border-b border-dls-border bg-dls-hover/20 px-5 py-2.5">
-          <div className="flex items-center gap-2">
-            <span className="w-28 shrink-0 text-[11px] font-medium text-gray-10">LoRA endpoint</span>
-            <input
-              type="text"
-              placeholder="tinker://<run-id>:train:0/sampler_weights/final"
-              value={customTinkerPath}
-              onChange={(e) => {
-                const value = e.target.value;
-                setCustomTinkerPath(value);
-                try {
-                  window.localStorage.setItem(TINKER_PATH_STORAGE_KEY, value);
-                } catch {}
-              }}
-              disabled={isRunning}
-              className="h-8 flex-1 rounded-lg border border-dls-border bg-dls-surface px-2.5 font-mono text-[11px] text-gray-12 focus:outline-none"
-            />
+      {providerType === "haloop-trained" ? (
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-dls-border bg-dls-hover/20 px-5 py-2">
+          <div className="text-[11px] text-gray-10">
+            Runs completed OPSD checkpoints served by your w8-haloop collector using the existing HALOOP_GATEWAY_URL and ADMIN_TOKEN in Settings → Environment.
           </div>
-          <div className="text-[10px] text-gray-10">
-            Uses TINKER_API_KEY from Settings → Environment and calls Tinker's OpenAI-compatible endpoint directly.
-          </div>
+          <button
+            type="button"
+            onClick={() => void refreshOpsdModels()}
+            disabled={isRunning || opsdModelsLoading}
+            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-dls-border bg-dls-surface px-2.5 text-[11px] font-medium text-gray-11 hover:bg-dls-hover disabled:opacity-50"
+          >
+            {opsdModelsLoading ? <Loader2 size={11} className="animate-spin" /> : null}
+            <span>Refresh models</span>
+          </button>
         </div>
       ) : null}
 

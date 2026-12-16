@@ -83,14 +83,6 @@ const PREDEFINED_CREDENTIALS: PredefinedCredentialDef[] = [
     placeholder: "sk-proj-...",
   },
   {
-    statusKey: "tinkerApiKey",
-    envVarName: "TINKER_API_KEY",
-    label: "TINKER_API_KEY",
-    description:
-      "Thinking Machines Tinker API key used by the CTF agent to run Tinker base models and trained LoRA checkpoints (tinker://.../sampler_weights/...).",
-    placeholder: "tml-...",
-  },
-  {
     statusKey: "haloopGatewayUrl",
     envVarName: "HALOOP_GATEWAY_URL",
     label: "HALOOP_GATEWAY_URL / W8_GATEWAY_URL",

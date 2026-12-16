@@ -32,34 +32,54 @@ import {
   CTF_HARNESS_ID,
   CTF_TOOLS,
   compactCtfHistory,
+  formatEvalObservation,
   normalizeChallengeOrigin,
+  parseHtmlElements,
+  queryHtmlElements,
   resolveChallengeUrl,
   toolCallToAction,
 } from "./ctf-tools.mjs";
 
 export const DEFAULT_CTF_MODEL = "deepseek/deepseek-chat";
-export const TINKER_OPENAI_BASE_URL = "https://tinker.thinkingmachines.dev/services/tinker-prod/oai/api/v1";
+
+async function resolveHaloopAdminConnection() {
+  let gatewayUrl = (
+    process.env.OPENRIND_CTF_COLLECTOR_URL ||
+    process.env.HALOOP_COLLECTOR_URL ||
+    process.env.HALOOP_GATEWAY_URL ||
+    process.env.W8_GATEWAY_URL ||
+    ""
+  ).trim();
+  let adminToken = (
+    process.env.W8_ADMIN_TOKEN ||
+    process.env.W8_BYOH_ADMIN_TOKEN ||
+    process.env.W8_OPSD_ADMIN_TOKEN ||
+    process.env.ADMIN_TOKEN ||
+    ""
+  ).trim();
+  try { gatewayUrl = (await getCredential("haloopGatewayUrl")) || gatewayUrl; } catch {}
+  try { adminToken = (await getCredential("w8AdminToken")) || adminToken; } catch {}
+  const capture = resolveCtfCaptureConfig(process.env, { gatewayUrl, adminToken });
+  return { collectorUrl: capture.collectorUrl, adminToken };
+}
+
+export function parseOpsdModelRunId(model) {
+  const raw = String(model || "").trim();
+  const runId = raw.startsWith("opsd/") ? raw.slice("opsd/".length) : raw;
+  return /^opsd_train_[a-f0-9]{32}$/.test(runId) ? runId : null;
+}
 
 export async function getCtfApiKeyInfo(options = {}) {
   const requestedProvider = String(options?.provider || "").trim().toLowerCase();
-  if (requestedProvider === "tinker") {
-    let storedTinkerKey = "";
-    try {
-      storedTinkerKey = (await getCredential("tinkerApiKey")) || "";
-    } catch {}
-    const apiKey = (storedTinkerKey || process.env.TINKER_API_KEY || "").trim();
-    const baseUrl = (
-      options?.baseUrl ||
-      process.env.TINKER_OPENAI_BASE_URL ||
-      TINKER_OPENAI_BASE_URL
-    ).trim();
+  if (requestedProvider === "haloop-trained") {
+    const { collectorUrl, adminToken } = await resolveHaloopAdminConnection();
     return {
-      apiKey,
-      provider: "tinker",
+      apiKey: adminToken,
+      provider: "haloop-trained",
       isAnthropic: false,
       isOpenRouter: false,
-      isTinker: true,
-      baseUrl,
+      isHaloopTrained: true,
+      baseUrl: collectorUrl || null,
     };
   }
 
@@ -93,7 +113,7 @@ export async function getCtfApiKeyInfo(options = {}) {
     provider,
     isAnthropic,
     isOpenRouter,
-    isTinker: false,
+    isHaloopTrained: false,
     baseUrl: null,
   };
 }
@@ -242,6 +262,7 @@ async function resolveCtfCaptureConfigWithCredentials(runName = null) {
 let activeRunAbort = null;
 let activeRunState = null;
 let activeChildProcess = null;
+let activeRunScreenshotter = null;
 
 function requestHttpWithCookies(urlStr, options = {}, cookieJar) {
   return new Promise((resolve, reject) => {
@@ -302,7 +323,7 @@ function requestHttpWithCookies(urlStr, options = {}, cookieJar) {
   });
 }
 
-async function executeEvalInContext(expr, hostPort, cookieJar, currentPageBody, onFetch = null, aliasOrigins = []) {
+export async function executeEvalInContext(expr, hostPort, cookieJar, currentPageBody, onFetch = null, aliasOrigins = []) {
   let loggedOutput = null;
   let lastFetchResponse = null;
 
@@ -383,71 +404,35 @@ async function executeEvalInContext(expr, hostPort, cookieJar, currentPageBody, 
       get length() { return storageMap.size; },
     };
 
+    const domElements = parseHtmlElements(currentPageBody);
+    const titleMatch = String(currentPageBody || "").match(/<title[^>]*>([^<]*)<\/title>/i);
+    const bodyEl = domElements.find((e) => e.tagName === "BODY");
+    const htmlEl = domElements.find((e) => e.tagName === "HTML");
+    const byTag = (tag) => {
+      const upper = String(tag || "").toUpperCase();
+      return upper === "*" ? domElements.slice() : domElements.filter((e) => e.tagName === upper);
+    };
     const contextDocument = {
-      title: "CTF Challenge",
-      body: {
-        get innerHTML() { return currentPageBody; },
-        get outerHTML() { return currentPageBody; },
+      title: titleMatch ? titleMatch[1].trim() : "CTF Challenge",
+      body: bodyEl || {
+        innerHTML: currentPageBody,
+        outerHTML: currentPageBody,
       },
-      documentElement: {
-        get innerHTML() { return currentPageBody; },
-        get outerHTML() { return currentPageBody; },
+      documentElement: htmlEl || {
+        innerHTML: currentPageBody,
+        outerHTML: currentPageBody,
       },
       cookie: Array.from(cookieJar.entries()).map(([k, v]) => `${k}=${v}`).join("; "),
-      getElementById: (id) => ({
-        id,
-        getAttribute: () => null,
-        innerHTML: currentPageBody,
-        outerHTML: currentPageBody,
-        click: () => {},
-      }),
-      querySelector: (sel) => ({
-        selector: sel,
-        getAttribute: () => null,
-        innerHTML: currentPageBody,
-        outerHTML: currentPageBody,
-        click: () => {},
-      }),
-      querySelectorAll: (sel) => {
-        const s = String(sel || "").toLowerCase();
-        if (s.includes("script")) {
-          const list = [];
-          const matches = currentPageBody.matchAll(/<script[^>]*src=["']([^"']+)["']/gi);
-          for (const m of matches) list.push({ src: m[1] });
-          return list;
-        }
-        if (s.includes("a") || s.includes("link")) {
-          const list = [];
-          const matches = currentPageBody.matchAll(/<a[^>]*href=["']([^"']+)["']/gi);
-          for (const m of matches) list.push({ href: m[1] });
-          return list;
-        }
-        if (s.includes("form")) {
-          const list = [];
-          const matches = currentPageBody.matchAll(/<form[^>]*action=["']([^"']+)["']/gi);
-          for (const m of matches) list.push({ action: m[1] });
-          return list;
-        }
-        return [];
-      },
-      get scripts() {
-        const list = [];
-        const matches = currentPageBody.matchAll(/<script[^>]*src=["']([^"']+)["']/gi);
-        for (const m of matches) list.push({ src: m[1] });
-        return list;
-      },
-      get forms() {
-        const list = [];
-        const matches = currentPageBody.matchAll(/<form[^>]*action=["']([^"']+)["']/gi);
-        for (const m of matches) list.push({ action: m[1] });
-        return list;
-      },
-      get links() {
-        const list = [];
-        const matches = currentPageBody.matchAll(/<a[^>]*href=["']([^"']+)["']/gi);
-        for (const m of matches) list.push({ href: m[1] });
-        return list;
-      },
+      getElementById: (id) => domElements.find((e) => e.id === String(id)) || null,
+      getElementsByTagName: (tag) => byTag(tag),
+      getElementsByName: (name) => domElements.filter((e) => e.getAttribute("name") === String(name)),
+      getElementsByClassName: (cls) =>
+        domElements.filter((e) => String(e.className || "").split(/\s+/).includes(String(cls))),
+      querySelector: (sel) => queryHtmlElements(currentPageBody, sel)[0] || null,
+      querySelectorAll: (sel) => queryHtmlElements(currentPageBody, sel),
+      get scripts() { return byTag("script"); },
+      get forms() { return byTag("form"); },
+      get links() { return byTag("a"); },
     };
     const contextWindow = {
       location: {
@@ -461,9 +446,10 @@ async function executeEvalInContext(expr, hostPort, cookieJar, currentPageBody, 
 
     const fn = new Function("fetch", "console", "document", "window", "localStorage", `return ${wrapped}`);
     const result = await fn(contextFetch, contextConsole, contextDocument, contextWindow, contextLocalStorage);
-    const finalVal = result !== undefined ? result : (loggedOutput !== null ? loggedOutput : lastFetchResponse);
-    if (finalVal === null || finalVal === undefined) return "Action completed.";
-    return typeof finalVal === "object" ? JSON.stringify(finalVal) : String(finalVal);
+    if (result !== undefined) return formatEvalObservation(result);
+    if (loggedOutput !== null) return loggedOutput;
+    if (lastFetchResponse !== null) return lastFetchResponse;
+    return formatEvalObservation(undefined);
   } catch (err) {
     if (loggedOutput) return loggedOutput;
     if (lastFetchResponse) return lastFetchResponse;
@@ -893,7 +879,7 @@ function _toolsUnsupportedError(message) {
 export async function callLlmInference({
   apiKey,
   isAnthropic,
-  isTinker = false,
+  isHaloopTrained = false,
   baseUrl,
   model,
   history,
@@ -979,7 +965,7 @@ export async function callLlmInference({
       const errMsg = data?.error?.message || `Anthropic API error ${res.status}`;
       if (useNativeTools && _toolsUnsupportedError(errMsg)) {
         toolsUnsupported = true;
-        const fallback = await callLlmInference({ apiKey, isAnthropic, isTinker, baseUrl, model, history, signal, useNativeTools: false });
+        const fallback = await callLlmInference({ apiKey, isAnthropic, isHaloopTrained, baseUrl, model, history, signal, useNativeTools: false });
         return { ...fallback, toolsUnsupported: true };
       }
       throw new Error(errMsg);
@@ -1005,21 +991,31 @@ export async function callLlmInference({
       rawResponse: data,
     };
   } else {
-    const rawBaseUrl = baseUrl ||
-                       process.env.OPENROUTER_BASE_URL ||
-                       process.env.OPENAI_BASE_URL ||
-                       process.env.LLM_BASE_URL ||
-                       "https://openrouter.ai/api/v1";
+    const opsdRunId = isHaloopTrained ? parseOpsdModelRunId(model) : null;
+    if (isHaloopTrained && !opsdRunId) {
+      throw new Error("Select a trained OPSD model from the dropdown.");
+    }
+    if (isHaloopTrained && (!baseUrl || !apiKey)) {
+      throw new Error("Configure HALOOP_GATEWAY_URL and ADMIN_TOKEN in Settings → Environment to run trained OPSD models.");
+    }
+    const rawBaseUrl = isHaloopTrained
+      ? `${baseUrl.replace(/\/+$/, "")}/v1/opsd/models/${opsdRunId}`
+      : baseUrl ||
+        process.env.OPENROUTER_BASE_URL ||
+        process.env.OPENAI_BASE_URL ||
+        process.env.LLM_BASE_URL ||
+        "https://openrouter.ai/api/v1";
     const endpoint = rawBaseUrl.endsWith("/chat/completions")
       ? rawBaseUrl
       : `${rawBaseUrl.replace(/\/+$/, "")}/chat/completions`;
 
-    const tokenLimit = model.includes("claude") ? 2048 : 4096;
+    const tokenLimit = isHaloopTrained ? 2048 : model.includes("claude") ? 2048 : 4096;
     const headers = {
       "Content-Type": "application/json",
       Authorization: `Bearer ${apiKey}`,
-      "HTTP-Referer": "https://openrind.com",
-      "X-Title": "Openrind Desktop",
+      ...(isHaloopTrained
+        ? {}
+        : { "HTTP-Referer": "https://openrind.com", "X-Title": "Openrind Desktop" }),
     };
     const jsonSchemaFormat = {
       type: "json_schema",
@@ -1049,13 +1045,11 @@ export async function callLlmInference({
       body: JSON.stringify(body),
     });
 
-    const isTinkerEndpoint = isTinker || /tinker\.thinkingmachines\.dev/i.test(rawBaseUrl);
     const baseBody = {
-      model,
+      model: isHaloopTrained ? `opsd/${opsdRunId}` : model,
       messages: history,
       temperature: 0,
       max_tokens: tokenLimit,
-      ...(isTinkerEndpoint ? { reasoning_effort: "none" } : {}),
     };
     let activeNative = useNativeTools;
     let toolsUnsupported = false;
@@ -1063,20 +1057,12 @@ export async function callLlmInference({
       ...baseBody,
       ...(activeNative
         ? { tools: CTF_TOOLS, tool_choice: "auto" }
-        : { response_format: jsonSchemaFormat }),
+        : isHaloopTrained
+          ? {}
+          : { response_format: jsonSchemaFormat }),
     });
 
     let data = await res.json();
-    if (isTinkerEndpoint && data?.error && String(data.error.message || "").toLowerCase().includes("reasoning_effort")) {
-      delete baseBody.reasoning_effort;
-      res = await send({
-        ...baseBody,
-        ...(activeNative
-          ? { tools: CTF_TOOLS, tool_choice: "auto" }
-          : { response_format: jsonSchemaFormat }),
-      });
-      data = await res.json();
-    }
     if (activeNative && data?.error) {
       const errMsg = String(data.error.message || "");
       if (_toolsUnsupportedError(errMsg)) {
@@ -1185,12 +1171,17 @@ export function extractActionJson(rawContent) {
   throw new Error("Failed to parse valid action JSON from model output");
 }
 
-async function capturePageScreenshot(url, cookieJar, outputPath) {
-  try {
+export function createRunScreenshotter() {
+  let win = null;
+  let disposed = false;
+
+  async function ensureWindow() {
+    if (disposed) return null;
+    if (win && !win.isDestroyed()) return win;
     const electron = await import("electron");
     const BrowserWindow = electron?.BrowserWindow || electron?.default?.BrowserWindow;
-    if (!BrowserWindow) return null;
-    const win = new BrowserWindow({
+    if (!BrowserWindow || disposed) return null;
+    win = new BrowserWindow({
       show: false,
       width: 1280,
       height: 800,
@@ -1198,43 +1189,66 @@ async function capturePageScreenshot(url, cookieJar, outputPath) {
         offscreen: true,
       },
     });
-    try {
-      win.webContents?.session?.on?.("will-download", (event) => {
-        event.preventDefault();
-      });
-      win.webContents?.setWindowOpenHandler?.(() => ({ action: "deny" }));
-      if (cookieJar && cookieJar.size > 0 && win.webContents?.session?.cookies) {
-        for (const [name, value] of cookieJar.entries()) {
-          try {
-            await win.webContents.session.cookies.set({
-              url,
-              name,
-              value,
-            });
-          } catch {}
-        }
-      }
-      await Promise.race([
-        win.loadURL(url),
-        new Promise((_, reject) => setTimeout(() => reject(new Error("Timeout")), 8000)),
-      ]).catch(() => {});
-      const img = await win.webContents.capturePage();
-      const pngBuffer = img.toPNG();
-      if (pngBuffer && pngBuffer.length > 0) {
-        await writeFile(outputPath, pngBuffer);
-        return {
-          path: outputPath,
-          sha256: createHash("sha256").update(pngBuffer).digest("hex"),
-          size: pngBuffer.length,
-        };
-      }
-    } finally {
-      if (!win.isDestroyed()) win.destroy();
-    }
-  } catch (err) {
-    console.warn("[ctf-service] Screenshot capture failed:", err.message);
+    win.webContents?.session?.on?.("will-download", (event) => {
+      event.preventDefault();
+    });
+    win.webContents?.setWindowOpenHandler?.(() => ({ action: "deny" }));
+    return win;
   }
-  return null;
+
+  return {
+    async capture(url, cookieJar, outputPath, signal) {
+      if (disposed || signal?.aborted) return null;
+      try {
+        const w = await ensureWindow();
+        if (!w || disposed || signal?.aborted) return null;
+        if (cookieJar && cookieJar.size > 0 && w.webContents?.session?.cookies) {
+          for (const [name, value] of cookieJar.entries()) {
+            try {
+              await w.webContents.session.cookies.set({ url, name, value });
+            } catch {}
+          }
+        }
+        if (disposed || signal?.aborted) return null;
+        let onAbort;
+        const aborted = new Promise((resolve) => {
+          onAbort = () => {
+            try { w.webContents?.stop?.(); } catch {}
+            resolve("aborted");
+          };
+          signal?.addEventListener("abort", onAbort, { once: true });
+        });
+        const state = await Promise.race([
+          w.loadURL(url).then(() => "loaded").catch(() => "loaded"),
+          new Promise((resolve) => setTimeout(() => resolve("timeout"), 4000)),
+          aborted,
+        ]);
+        signal?.removeEventListener("abort", onAbort);
+        if (state === "aborted" || disposed || signal?.aborted || w.isDestroyed()) return null;
+        const img = await w.webContents.capturePage();
+        if (disposed || signal?.aborted || w.isDestroyed()) return null;
+        const pngBuffer = img.toPNG();
+        if (pngBuffer && pngBuffer.length > 0) {
+          await writeFile(outputPath, pngBuffer);
+          return {
+            path: outputPath,
+            sha256: createHash("sha256").update(pngBuffer).digest("hex"),
+            size: pngBuffer.length,
+          };
+        }
+      } catch (err) {
+        console.warn("[ctf-service] Screenshot capture failed:", err.message);
+      }
+      return null;
+    },
+    dispose() {
+      disposed = true;
+      if (win && !win.isDestroyed()) {
+        try { win.destroy(); } catch {}
+      }
+      win = null;
+    },
+  };
 }
 
 export function createCtfService() {
@@ -1560,16 +1574,29 @@ export function createCtfService() {
 
     async getProviderInfo() {
       const info = await getCtfApiKeyInfo();
-      let hasTinkerKey = Boolean(process.env.TINKER_API_KEY?.trim());
-      try {
-        hasTinkerKey = hasTinkerKey || Boolean((await getCredential("tinkerApiKey"))?.trim());
-      } catch {}
       return {
         provider: info.provider,
         hasKey: Boolean(info.apiKey),
         keyMasked: info.apiKey ? (info.apiKey.slice(0, 7) + "..." + info.apiKey.slice(-4)) : null,
-        hasTinkerKey,
       };
+    },
+
+    async listOpsdModels() {
+      const { collectorUrl, adminToken } = await resolveHaloopAdminConnection();
+      if (!collectorUrl || !adminToken) {
+        throw new Error(
+          "Configure HALOOP_GATEWAY_URL and ADMIN_TOKEN in Settings → Environment to list trained OPSD models.",
+        );
+      }
+      const res = await fetch(`${collectorUrl}/v1/opsd/models`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+        signal: AbortSignal.timeout(15_000),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error?.message || `Failed to list OPSD models (${res.status}).`);
+      }
+      return Array.isArray(data?.data) ? data.data : [];
     },
 
     async importTask(input) {
@@ -1978,12 +2005,14 @@ export function createCtfService() {
       // Resolved once the API key is known; hoisted so saveTraces (defined
       // outside the try block) can record the model actually used.
       let effectiveModel = model;
-      let effectiveProvider = requestedProvider === "tinker" ? "tinker" : "openrouter";
+      let effectiveProvider = requestedProvider === "haloop-trained" ? "haloop-trained" : "openrouter";
       const steps = [];
       const challengeEvents = [];
       let solved = false;
       let finalFlag = "";
       const cookieJar = new Map();
+      const screenshotter = createRunScreenshotter();
+      activeRunScreenshotter = screenshotter;
 
       const tracesRoot = activeDirectory && existsSync(activeDirectory)
         ? join(activeDirectory, "ctf-traces")
@@ -1996,6 +2025,7 @@ export function createCtfService() {
       );
 
       let contextCompacted = false;
+      let containerCleanup = Promise.resolve();
       const recordSiteEvent = (method, path, status = 200) => {
         challengeEvents.push({
           kind: "site",
@@ -2125,7 +2155,12 @@ export function createCtfService() {
         try {
           const captureConfig = await resolveCtfCaptureConfigWithCredentials(runName);
           if (captureConfig.enabled) {
-            onStatus?.({ phase: "uploading", message: `Uploading run traces and artifacts to Haloop project ${runName}...` });
+            onStatus?.({
+              phase: wasStopped ? "stopping" : "uploading",
+              message: wasStopped
+                ? "Run stopped. Local traces saved; syncing to Haloop..."
+                : `Uploading run traces and artifacts to Haloop project ${runName}...`,
+            });
             const challengeEventsJsonl = (challengeEvents.length > 0 ? challengeEvents : [
               {
                 kind: "judge",
@@ -2135,7 +2170,7 @@ export function createCtfService() {
                 correct: wasSolved,
               }
             ]).map((e) => JSON.stringify(e)).join("\n") + "\n";
-            const uploadResult = await emitCtfRunEvidence({
+            const uploadPromise = emitCtfRunEvidence({
               config: captureConfig,
               task,
               runId,
@@ -2151,6 +2186,17 @@ export function createCtfService() {
               artifactsDir,
               verifierName: "challenge-server.mjs",
             });
+            const uploadResult = wasStopped
+              ? await Promise.race([
+                  uploadPromise,
+                  new Promise((_, reject) => setTimeout(() => reject(new Error("Haloop sync timed out after stop; local traces are saved.")), 4000)),
+                ]).catch((err) => ({
+                  project: runName,
+                  spansWritten: 0,
+                  artifactsUploaded: 0,
+                  problems: [err.message],
+                }))
+              : await uploadPromise;
             trajectory.upload = {
               project: uploadResult.project,
               status: uploadResult.problems.length === 0 ? "uploaded" : "partial",
@@ -2240,13 +2286,13 @@ export function createCtfService() {
         const apiKey = keyInfo.apiKey;
         if (!apiKey) {
           throw new Error(
-            keyInfo.isTinker
-              ? "Missing Tinker API key. Configure TINKER_API_KEY in Settings → Environment."
+            keyInfo.isHaloopTrained
+              ? "Missing Haloop admin token. Configure ADMIN_TOKEN in Settings → Environment to run trained OPSD models."
               : "Missing API key. Please configure ANTHROPIC_API_KEY or OPENROUTER_API_KEY in Settings → Environment."
           );
         }
-        if (keyInfo.isTinker && (!String(model || "").trim() || model === "custom" || model === "custom-tinker")) {
-          throw new Error("Enter a Tinker model ID (for example Qwen/Qwen3.5-9B) or a trained adapter path (tinker://.../sampler_weights/final).");
+        if (keyInfo.isHaloopTrained && !parseOpsdModelRunId(model)) {
+          throw new Error("Select a trained OPSD model from the dropdown. Complete an OPSD training run first if the list is empty.");
         }
 
         effectiveModel = normalizeModelName(model, keyInfo.isAnthropic);
@@ -2352,7 +2398,7 @@ Keep thoughts concise (1-2 sentences).`,
               const inferRes = await callLlmInference({
                 apiKey,
                 isAnthropic: keyInfo.isAnthropic,
-                isTinker: keyInfo.isTinker,
+                isHaloopTrained: keyInfo.isHaloopTrained,
                 baseUrl: keyInfo.baseUrl,
                 model: effectiveModel,
                 history,
@@ -2695,10 +2741,10 @@ Keep thoughts concise (1-2 sentences).`,
             const turnDuration = Date.now() - turnStart;
 
             let screenshotArtifact = null;
-            if (artifactsDir && !openedNonHtml) {
+            if (artifactsDir && !openedNonHtml && !activeRunAbort?.signal?.aborted) {
               await mkdir(artifactsDir, { recursive: true }).catch(() => {});
               const ssPath = join(artifactsDir, `step-${turn}.png`);
-              screenshotArtifact = await capturePageScreenshot(currentUrl, cookieJar, ssPath);
+              screenshotArtifact = await screenshotter.capture(currentUrl, cookieJar, ssPath, activeRunAbort?.signal);
             }
 
             const step = {
@@ -2734,23 +2780,30 @@ Keep thoughts concise (1-2 sentences).`,
         }
 
         if (activeRunAbort?.signal?.aborted) {
+          onStatus?.({ phase: "stopping", message: "Execution stopped by user. Saving traces..." });
           const traj = await saveTraces(false, finalFlag, true);
+          await containerCleanup;
           onStatus?.({ phase: "stopped", message: "Execution stopped by user." });
           return { solved: false, stopped: true, trajectory: traj };
         }
       } finally {
+        screenshotter.dispose();
+        if (activeRunScreenshotter === screenshotter) activeRunScreenshotter = null;
         if (!activeRunAbort?.signal?.aborted) {
           onStatus?.({ phase: "cleaning", message: "Cleaning up container..." });
         }
         if (composeArgs) {
-          await runDocker([...composeArgs, "down", "-v", "--remove-orphans"], { timeout: 60_000 }).catch(() => {});
-          if (composeOverridePath) await rm(composeOverridePath, { force: true }).catch(() => {});
+          containerCleanup = (async () => {
+            await runDocker([...composeArgs, "down", "-v", "--remove-orphans"], { timeout: 60_000 }).catch(() => {});
+            if (composeOverridePath) await rm(composeOverridePath, { force: true }).catch(() => {});
+          })();
         } else {
-          await runDocker(["rm", "-f", containerName], { timeout: 10_000 }).catch(() => {});
+          containerCleanup = runDocker(["rm", "-f", containerName], { timeout: 10_000 }).catch(() => {});
         }
       }
 
       const trajectory = await saveTraces(solved, finalFlag, false);
+      await containerCleanup;
 
       onStatus?.({
         phase: "completed",
@@ -2768,6 +2821,8 @@ Keep thoughts concise (1-2 sentences).`,
           activeRunState.message = "Stopping agent and saving traces...";
         }
         activeRunAbort.abort();
+        activeRunScreenshotter?.dispose();
+        activeRunScreenshotter = null;
       }
       return { stopping: Boolean(activeRunAbort) };
     },

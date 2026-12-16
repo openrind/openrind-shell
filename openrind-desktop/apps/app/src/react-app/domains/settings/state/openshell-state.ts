@@ -52,7 +52,6 @@ export type OpenrindShellCredentialKey =
   | "openRouterApiKey"
   | "codexApiKey"
   | "openaiApiKey"
-  | "tinkerApiKey"
   | "openrindGatewayApiKey"
   | "elevenLabsApiKey"
   | "haloopGatewayUrl"
@@ -65,7 +64,6 @@ export type OpenrindShellCredentialStatus = {
   openRouterApiKey?: "set" | "unset";
   codexApiKey?: "set" | "unset";
   openaiApiKey?: "set" | "unset";
-  tinkerApiKey?: "set" | "unset";
   openrindGatewayApiKey: "set" | "unset";
   elevenLabsApiKey: "set" | "unset";
   haloopGatewayUrl?: "set" | "unset";
@@ -82,8 +80,6 @@ export type OpenrindShellCredentialStatus = {
   codexApiKey_updatedAt?: number;
   openaiApiKey_masked?: string;
   openaiApiKey_updatedAt?: number;
-  tinkerApiKey_masked?: string;
-  tinkerApiKey_updatedAt?: number;
   openrindGatewayApiKey_masked?: string;
   openrindGatewayApiKey_updatedAt?: number;
   elevenLabsApiKey_masked?: string;

@@ -6,6 +6,7 @@ import { join } from "node:path";
 
 import {
   createCtfService,
+  createRunScreenshotter,
   extractHarborFlag,
   resolveCtfTaskBuild,
   scanDirectoryForChallenges,
@@ -200,4 +201,28 @@ test("Harbor tasks build from environment/Dockerfile without exposing task.toml 
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("stopTask returns synchronously and aborted screenshot capture exits immediately", async () => {
+  const service = createCtfService();
+  let releaseRun;
+  const gate = new Promise((resolve) => { releaseRun = resolve; });
+  service._executeRun = async () => {
+    await gate;
+    return { solved: false, stopped: true };
+  };
+  const runPromise = service.runTask({ taskId: "idor-mass-assignment" });
+  const t0 = Date.now();
+  assert.deepEqual(service.stopTask(), { stopping: true });
+  assert.ok(Date.now() - t0 < 50, "stopTask must not block on cleanup or uploads");
+  releaseRun();
+  await runPromise;
+  assert.deepEqual(service.getRunStatus(), { running: false, stopping: false });
+
+  const screenshotter = createRunScreenshotter();
+  const ac = new AbortController();
+  ac.abort();
+  const shot = await screenshotter.capture("http://127.0.0.1:1/", new Map(), join(tmpdir(), "should-not-exist.png"), ac.signal);
+  assert.equal(shot, null);
+  screenshotter.dispose();
 });
