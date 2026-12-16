@@ -39,6 +39,22 @@ const ANTHROPIC_PRESETS = [
   { id: "custom", label: "Custom..." },
 ];
 
+type CtfProvider = "anthropic" | "openrouter" | "haloop-trained";
+
+type OpsdModelOption = {
+  id: string;
+  training_run_id: string;
+  profile: string;
+  base_model: string;
+};
+
+export function normalizeOpsdModelInput(value: string): string | null {
+  const trimmed = String(value || "").trim();
+  if (/^opsd_train_[a-f0-9]{32}$/i.test(trimmed)) return `opsd/${trimmed.toLowerCase()}`;
+  if (/^opsd\/opsd_train_[a-f0-9]{32}$/i.test(trimmed)) return trimmed.toLowerCase();
+  return null;
+}
+
 export type CtfStep = {
   number: number;
   totalSteps?: number;
@@ -62,13 +78,18 @@ export type CtfSurfaceProps = {
 export function CtfSurface(props: CtfSurfaceProps) {
   const { task } = props;
 
-  const [providerType, setProviderType] = useState<"anthropic" | "openrouter">("openrouter");
+  const [providerType, setProviderType] = useState<CtfProvider>("openrouter");
   const [selectedModelPreset, setSelectedModelPreset] = useState("deepseek/deepseek-chat");
   const [customModelText, setCustomModelText] = useState("");
+  const [opsdModels, setOpsdModels] = useState<OpsdModelOption[]>([]);
+  const [opsdModelsLoading, setOpsdModelsLoading] = useState(false);
+  const [opsdSearch, setOpsdSearch] = useState("");
+  const [opsdDropdownOpen, setOpsdDropdownOpen] = useState(false);
   const [maxSteps, setMaxSteps] = useState(50);
 
   const [isBuilding, setIsBuilding] = useState(false);
   const [isRunning, setIsRunning] = useState(false);
+  const [isStopping, setIsStopping] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [steps, setSteps] = useState<CtfStep[]>([]);
   const [solvedFlag, setSolvedFlag] = useState<string | null>(null);
@@ -81,13 +102,63 @@ export function CtfSurface(props: CtfSurfaceProps) {
   const [exportDropdownOpen, setExportDropdownOpen] = useState(false);
   const [exportBusy, setExportBusy] = useState(false);
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
+  const opsdPickerRef = useRef<HTMLDivElement | null>(null);
 
   const stepsEndRef = useRef<HTMLDivElement | null>(null);
 
   const activeModel =
-    selectedModelPreset === "custom" && customModelText.trim()
+    providerType !== "haloop-trained" && selectedModelPreset === "custom" && customModelText.trim()
       ? customModelText.trim()
       : selectedModelPreset;
+
+  const selectedOpsdModel = opsdModels.find((m) => m.id === selectedModelPreset) || null;
+  const opsdInputDisplay = opsdDropdownOpen
+    ? opsdSearch
+    : selectedOpsdModel
+      ? `${selectedOpsdModel.base_model} · ${selectedOpsdModel.profile} (${selectedOpsdModel.training_run_id.slice(-6)})`
+      : selectedModelPreset || "";
+  const opsdQuery = opsdSearch.trim().toLowerCase();
+  const filteredOpsdModels = opsdModels.filter((m) =>
+    !opsdQuery || `${m.base_model} ${m.profile} ${m.id}`.toLowerCase().includes(opsdQuery),
+  );
+  const customOpsdCandidate = normalizeOpsdModelInput(opsdSearch);
+
+  useEffect(() => {
+    if (!opsdDropdownOpen) return;
+    function handleOpsdClickOutside(e: MouseEvent) {
+      if (opsdPickerRef.current && !opsdPickerRef.current.contains(e.target as Node)) {
+        setOpsdDropdownOpen(false);
+      }
+    }
+    document.addEventListener("mousedown", handleOpsdClickOutside);
+    return () => document.removeEventListener("mousedown", handleOpsdClickOutside);
+  }, [opsdDropdownOpen]);
+
+  const refreshOpsdModels = async () => {
+    const invoke = (window as any).__OPENRIND_DESKTOP_ELECTRON__?.invokeDesktop;
+    if (!invoke) return;
+    setOpsdModelsLoading(true);
+    try {
+      const models = (await invoke("ctfListOpsdModels")) as OpsdModelOption[];
+      const list = Array.isArray(models) ? models : [];
+      setOpsdModels(list);
+      setSelectedModelPreset((prev) => {
+        if (list.some((m) => m.id === prev) || normalizeOpsdModelInput(prev)) return prev;
+        return list[0]?.id || "";
+      });
+    } catch (err: any) {
+      setOpsdModels([]);
+      setSelectedModelPreset((prev) => (normalizeOpsdModelInput(prev) ? prev : ""));
+      setStatusMessage(`Could not load trained OPSD models: ${err?.message || String(err)}`);
+    } finally {
+      setOpsdModelsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (providerType !== "haloop-trained") return;
+    void refreshOpsdModels();
+  }, [providerType]);
 
   useEffect(() => {
     if (!task) return;
@@ -164,6 +235,31 @@ export function CtfSurface(props: CtfSurfaceProps) {
     void checkProvider();
   }, [task?.id]);
 
+  const onRefreshTasksRef = useRef(props.onRefreshTasks);
+  onRefreshTasksRef.current = props.onRefreshTasks;
+
+  const applyRunResult = (res: any) => {
+    setIsRunning(false);
+    setIsStopping(false);
+    if (res?.solved) {
+      setIsSolved(true);
+      setSolvedFlag(res.flag);
+    }
+    if (res?.trajectory) {
+      setRawTrajectory(res.trajectory);
+      const runLabel = res.trajectory.runName || res.trajectory.runId;
+      const upload = res.trajectory.upload;
+      if (upload?.status === "uploaded") {
+        setHarborNotice(`Saved run ${runLabel} and uploaded ${upload.spansWritten} spans + ${upload.artifactsUploaded} artifacts to Haloop project ${upload.project}.`);
+      } else if (upload?.status === "partial" || upload?.status === "failed") {
+        setHarborNotice(`Saved run ${runLabel} locally. Haloop upload ${upload.status}; use Export → Upload to Haloop to retry.`);
+      } else if (runLabel) {
+        setHarborNotice(`Saved run ${runLabel} locally under ctf-traces/${runLabel}.`);
+      }
+    }
+    onRefreshTasksRef.current?.();
+  };
+
   useEffect(() => {
     const electron = (window as any).__OPENRIND_DESKTOP_ELECTRON__;
     if (!electron?.ctf) return;
@@ -178,24 +274,7 @@ export function CtfSurface(props: CtfSurfaceProps) {
     });
 
     const unsubComplete = electron.ctf.onComplete?.((res: any) => {
-      setIsRunning(false);
-      if (res?.solved) {
-        setIsSolved(true);
-        setSolvedFlag(res.flag);
-      }
-      if (res?.trajectory) {
-        setRawTrajectory(res.trajectory);
-        const runLabel = res.trajectory.runName || res.trajectory.runId;
-        const upload = res.trajectory.upload;
-        if (upload?.status === "uploaded") {
-          setHarborNotice(`Saved run ${runLabel} and uploaded ${upload.spansWritten} spans + ${upload.artifactsUploaded} artifacts to Haloop project ${upload.project}.`);
-        } else if (upload?.status === "partial" || upload?.status === "failed") {
-          setHarborNotice(`Saved run ${runLabel} locally. Haloop upload ${upload.status}; use Export → Upload to Haloop to retry.`);
-        } else if (runLabel) {
-          setHarborNotice(`Saved run ${runLabel} locally under ctf-traces/${runLabel}.`);
-        }
-      }
-      props.onRefreshTasks?.();
+      applyRunResult(res);
     });
 
     return () => {
@@ -203,11 +282,55 @@ export function CtfSurface(props: CtfSurfaceProps) {
       unsubStatus?.();
       unsubComplete?.();
     };
-  }, [props.onRefreshTasks]);
+  }, []);
+
+  useEffect(() => {
+    const invoke = (window as any).__OPENRIND_DESKTOP_ELECTRON__?.invokeDesktop;
+    if (!invoke) return;
+    let cancelled = false;
+
+    const syncStatus = async () => {
+      try {
+        const status = await invoke("ctfGetRunStatus");
+        if (cancelled || !status) return;
+        if (status.running) {
+          setIsRunning(true);
+          setIsStopping(Boolean(status.stopping));
+          if (status.message) setStatusMessage(status.message);
+        } else {
+          setIsRunning(false);
+          setIsStopping(false);
+        }
+      } catch {}
+    };
+
+    void syncStatus();
+    const interval = isRunning ? window.setInterval(syncStatus, 2000) : null;
+    return () => {
+      cancelled = true;
+      if (interval !== null) window.clearInterval(interval);
+    };
+  }, [isRunning]);
+
+  const handleProviderChange = (next: CtfProvider) => {
+    setProviderType(next);
+    if (next === "anthropic") {
+      setSelectedModelPreset("claude-3-7-sonnet-20250219");
+    } else if (next === "haloop-trained") {
+      setSelectedModelPreset(opsdModels[0]?.id || "");
+    } else {
+      setSelectedModelPreset("deepseek/deepseek-chat");
+    }
+  };
 
   const handleRunTask = async () => {
     if (!task || isRunning) return;
+    if (providerType === "haloop-trained" && !activeModel) {
+      setStatusMessage("No trained OPSD models found on the collector. Complete an OPSD training run first, then click Refresh.");
+      return;
+    }
     setIsRunning(true);
+    setIsStopping(false);
     setSteps([]);
     setSolvedFlag(null);
     setIsSolved(false);
@@ -218,24 +341,30 @@ export function CtfSurface(props: CtfSurfaceProps) {
       const invoke = (window as any).__OPENRIND_DESKTOP_ELECTRON__?.invokeDesktop;
       if (!invoke) throw new Error("Desktop bridge unavailable");
 
-      await invoke("ctfRunTask", {
+      const result = await invoke("ctfRunTask", {
         taskId: task.id,
         model: activeModel,
         maxSteps,
+        provider: providerType,
       });
+      applyRunResult(result);
     } catch (err: any) {
       setStatusMessage(`Error: ${err?.message || String(err)}`);
       setIsRunning(false);
+      setIsStopping(false);
     }
   };
 
   const handleStopTask = async () => {
+    if (!isRunning || isStopping) return;
+    setIsStopping(true);
+    setStatusMessage("Stopping agent and saving traces...");
     try {
       const invoke = (window as any).__OPENRIND_DESKTOP_ELECTRON__?.invokeDesktop;
       if (invoke) await invoke("ctfStopTask");
-    } catch {}
-    setIsRunning(false);
-    setStatusMessage("Stopped by user.");
+    } catch {
+      setIsStopping(false);
+    }
   };
 
   useEffect(() => {
@@ -340,21 +469,110 @@ export function CtfSurface(props: CtfSurfaceProps) {
 
         {/* Action Controls */}
         <div className="flex items-center gap-2 shrink-0">
-          {/* Model Selector */}
+          {/* Provider + Model Selector */}
           <div className="flex items-center gap-1">
             <select
               className="h-8 rounded-lg border border-dls-border bg-dls-hover px-2 text-[12px] text-gray-12 focus:outline-none"
-              value={selectedModelPreset}
-              onChange={(e) => setSelectedModelPreset(e.target.value)}
+              value={providerType}
+              onChange={(e) => handleProviderChange(e.target.value as CtfProvider)}
               disabled={isRunning}
+              title="Inference provider"
             >
-              {(providerType === "anthropic" ? ANTHROPIC_PRESETS : OPENROUTER_PRESETS).map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.label}
-                </option>
-              ))}
+              <option value="openrouter">OpenRouter</option>
+              <option value="anthropic">Anthropic</option>
+              <option value="haloop-trained">Haloop Trained (OPSD)</option>
             </select>
-            {selectedModelPreset === "custom" ? (
+            {providerType === "haloop-trained" ? (
+              <div className="relative" ref={opsdPickerRef}>
+                <input
+                  type="text"
+                  role="combobox"
+                  aria-expanded={opsdDropdownOpen}
+                  aria-label="Search or enter trained OPSD model ID"
+                  placeholder={opsdModelsLoading ? "Loading trained models..." : "Search or paste opsd/opsd_train_..."}
+                  value={opsdInputDisplay}
+                  onFocus={(e) => {
+                    setOpsdSearch("");
+                    setOpsdDropdownOpen(true);
+                    e.target.select();
+                  }}
+                  onChange={(e) => {
+                    setOpsdSearch(e.target.value);
+                    setOpsdDropdownOpen(true);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      if (customOpsdCandidate) {
+                        setSelectedModelPreset(customOpsdCandidate);
+                        setOpsdDropdownOpen(false);
+                      } else if (filteredOpsdModels.length > 0) {
+                        setSelectedModelPreset(filteredOpsdModels[0].id);
+                        setOpsdDropdownOpen(false);
+                      }
+                    } else if (e.key === "Escape") {
+                      setOpsdDropdownOpen(false);
+                    }
+                  }}
+                  disabled={isRunning}
+                  className="h-8 w-80 rounded-lg border border-dls-border bg-dls-hover px-2.5 text-[12px] text-gray-12 focus:outline-none"
+                />
+                {opsdDropdownOpen ? (
+                  <div className="absolute left-0 top-full mt-1.5 w-[26rem] max-h-80 overflow-y-auto rounded-[14px] border border-dls-border bg-dls-surface p-1.5 shadow-[var(--dls-shell-shadow)] z-50 text-[12px]">
+                    {customOpsdCandidate ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedModelPreset(customOpsdCandidate);
+                          setOpsdDropdownOpen(false);
+                        }}
+                        className="w-full rounded-[10px] p-2 text-left hover:bg-dls-hover transition-colors border-b border-dls-border/60 mb-1"
+                      >
+                        <div className="text-[11px] font-medium text-indigo-11">Use custom OPSD model</div>
+                        <div className="font-mono text-[11px] text-dls-text break-all">{customOpsdCandidate}</div>
+                      </button>
+                    ) : null}
+                    {filteredOpsdModels.map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => {
+                          setSelectedModelPreset(m.id);
+                          setOpsdDropdownOpen(false);
+                        }}
+                        className={`w-full rounded-[10px] p-2 text-left hover:bg-dls-hover transition-colors ${
+                          m.id === selectedModelPreset ? "bg-dls-hover" : ""
+                        }`}
+                      >
+                        <div className="font-medium text-dls-text">{m.base_model} · {m.profile}</div>
+                        <div className="font-mono text-[10px] text-dls-secondary break-all">{m.id}</div>
+                      </button>
+                    ))}
+                    {filteredOpsdModels.length === 0 && !customOpsdCandidate ? (
+                      <div className="px-2.5 py-2 text-[11px] text-dls-secondary leading-relaxed">
+                        {opsdModelsLoading
+                          ? "Loading trained models..."
+                          : "No matching models. Paste a full opsd/opsd_train_<32-hex> ID (or bare opsd_train_<32-hex>) and press Enter to use it directly."}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            ) : (
+              <select
+                className="h-8 max-w-64 rounded-lg border border-dls-border bg-dls-hover px-2 text-[12px] text-gray-12 focus:outline-none"
+                value={selectedModelPreset}
+                onChange={(e) => setSelectedModelPreset(e.target.value)}
+                disabled={isRunning}
+              >
+                {(providerType === "anthropic" ? ANTHROPIC_PRESETS : OPENROUTER_PRESETS).map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label}
+                  </option>
+                ))}
+              </select>
+            )}
+            {providerType !== "haloop-trained" && selectedModelPreset === "custom" ? (
               <input
                 type="text"
                 placeholder="Model ID..."
@@ -385,10 +603,11 @@ export function CtfSurface(props: CtfSurfaceProps) {
             <button
               type="button"
               onClick={handleStopTask}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-red-9 px-3 text-[12px] font-medium text-white transition-colors hover:bg-red-10"
+              disabled={isStopping}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-red-9 px-3 text-[12px] font-medium text-white transition-colors hover:bg-red-10 disabled:cursor-wait disabled:opacity-80"
             >
-              <Square size={12} fill="currentColor" />
-              <span>Stop</span>
+              {isStopping ? <Loader2 size={12} className="animate-spin" /> : <Square size={12} fill="currentColor" />}
+              <span>{isStopping ? "Stopping..." : "Stop"}</span>
             </button>
           ) : isBuilding ? (
             <button
@@ -492,6 +711,23 @@ export function CtfSurface(props: CtfSurfaceProps) {
           </div>
         </div>
       </header>
+
+      {providerType === "haloop-trained" ? (
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-dls-border bg-dls-hover/20 px-5 py-2">
+          <div className="text-[11px] text-gray-10">
+            Runs completed OPSD checkpoints served by your w8-haloop collector using the existing HALOOP_GATEWAY_URL and ADMIN_TOKEN in Settings → Environment.
+          </div>
+          <button
+            type="button"
+            onClick={() => void refreshOpsdModels()}
+            disabled={isRunning || opsdModelsLoading}
+            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-dls-border bg-dls-surface px-2.5 text-[11px] font-medium text-gray-11 hover:bg-dls-hover disabled:opacity-50"
+          >
+            {opsdModelsLoading ? <Loader2 size={11} className="animate-spin" /> : null}
+            <span>Refresh models</span>
+          </button>
+        </div>
+      ) : null}
 
       {/* Main Surface */}
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-6 py-4 space-y-4">

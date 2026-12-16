@@ -1,8 +1,9 @@
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
+import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
 import { DISTRO_NAME, toWslPath, wslRun, wslSpawn } from "./wsl.mjs";
@@ -11,6 +12,17 @@ import { buildHarborTaskFiles, createZipBuffer } from "./harbor-exporter.mjs";
 import { createTracePackZip } from "./tracepack-builder.mjs";
 import { projectToSellTraces } from "./selltraces-projector.mjs";
 import { generateHarborTaskFromTrajectory } from "./generate-harbor-task.mjs";
+import {
+  HARBOR_CANARY_PATHS,
+  adaptHarborDescriptionForBrowser,
+  buildComposeOverride,
+  extractCanaryFromText,
+  isHarborTaskFolder,
+  isOpenrindFallbackDockerfile,
+  parseHarborCompose,
+  parseHarborTaskToml,
+  resolveHarborPlan,
+} from "./ctf-harbor.mjs";
 import { getAllTasks, registerDynamicTask } from "./ctf-tasks.mjs";
 import { allocateRunDirectory, findLatestTraceInRoot } from "./ctf-run-layout.mjs";
 import { checkTrajectoryIntegrity, emitCtfRunEvidence, resolveCtfCaptureConfig } from "./ctf-evidence.mjs";
@@ -20,14 +32,57 @@ import {
   CTF_HARNESS_ID,
   CTF_TOOLS,
   compactCtfHistory,
+  formatEvalObservation,
   normalizeChallengeOrigin,
+  parseHtmlElements,
+  queryHtmlElements,
   resolveChallengeUrl,
   toolCallToAction,
 } from "./ctf-tools.mjs";
 
 export const DEFAULT_CTF_MODEL = "deepseek/deepseek-chat";
 
-export async function getCtfApiKeyInfo() {
+async function resolveHaloopAdminConnection() {
+  let gatewayUrl = (
+    process.env.OPENRIND_CTF_COLLECTOR_URL ||
+    process.env.HALOOP_COLLECTOR_URL ||
+    process.env.HALOOP_GATEWAY_URL ||
+    process.env.W8_GATEWAY_URL ||
+    ""
+  ).trim();
+  let adminToken = (
+    process.env.W8_ADMIN_TOKEN ||
+    process.env.W8_BYOH_ADMIN_TOKEN ||
+    process.env.W8_OPSD_ADMIN_TOKEN ||
+    process.env.ADMIN_TOKEN ||
+    ""
+  ).trim();
+  try { gatewayUrl = (await getCredential("haloopGatewayUrl")) || gatewayUrl; } catch {}
+  try { adminToken = (await getCredential("w8AdminToken")) || adminToken; } catch {}
+  const capture = resolveCtfCaptureConfig(process.env, { gatewayUrl, adminToken });
+  return { collectorUrl: capture.collectorUrl, adminToken };
+}
+
+export function parseOpsdModelRunId(model) {
+  const raw = String(model || "").trim();
+  const runId = raw.startsWith("opsd/") ? raw.slice("opsd/".length) : raw;
+  return /^opsd_train_[a-f0-9]{32}$/.test(runId) ? runId : null;
+}
+
+export async function getCtfApiKeyInfo(options = {}) {
+  const requestedProvider = String(options?.provider || "").trim().toLowerCase();
+  if (requestedProvider === "haloop-trained") {
+    const { collectorUrl, adminToken } = await resolveHaloopAdminConnection();
+    return {
+      apiKey: adminToken,
+      provider: "haloop-trained",
+      isAnthropic: false,
+      isOpenRouter: false,
+      isHaloopTrained: true,
+      baseUrl: collectorUrl || null,
+    };
+  }
+
   let storedAnthropicKey = "";
   try {
     storedAnthropicKey = (await getCredential("anthropicApiKey")) || "";
@@ -58,6 +113,8 @@ export async function getCtfApiKeyInfo() {
     provider,
     isAnthropic,
     isOpenRouter,
+    isHaloopTrained: false,
+    baseUrl: null,
   };
 }
 
@@ -203,7 +260,9 @@ async function resolveCtfCaptureConfigWithCredentials(runName = null) {
 }
 
 let activeRunAbort = null;
+let activeRunState = null;
 let activeChildProcess = null;
+let activeRunScreenshotter = null;
 
 function requestHttpWithCookies(urlStr, options = {}, cookieJar) {
   return new Promise((resolve, reject) => {
@@ -264,7 +323,7 @@ function requestHttpWithCookies(urlStr, options = {}, cookieJar) {
   });
 }
 
-async function executeEvalInContext(expr, hostPort, cookieJar, currentPageBody, onFetch = null) {
+export async function executeEvalInContext(expr, hostPort, cookieJar, currentPageBody, onFetch = null, aliasOrigins = []) {
   let loggedOutput = null;
   let lastFetchResponse = null;
 
@@ -279,7 +338,7 @@ async function executeEvalInContext(expr, hostPort, cookieJar, currentPageBody, 
   };
 
   const contextFetch = async (url, opts = {}) => {
-    const resolvedUrl = resolveChallengeUrl(url, hostPort);
+    const resolvedUrl = resolveChallengeUrl(url, hostPort, aliasOrigins);
     const fullUrl = resolvedUrl.startsWith("http")
       ? resolvedUrl
       : `http://127.0.0.1:${hostPort}${resolvedUrl.startsWith("/") ? resolvedUrl : "/" + resolvedUrl}`;
@@ -345,71 +404,35 @@ async function executeEvalInContext(expr, hostPort, cookieJar, currentPageBody, 
       get length() { return storageMap.size; },
     };
 
+    const domElements = parseHtmlElements(currentPageBody);
+    const titleMatch = String(currentPageBody || "").match(/<title[^>]*>([^<]*)<\/title>/i);
+    const bodyEl = domElements.find((e) => e.tagName === "BODY");
+    const htmlEl = domElements.find((e) => e.tagName === "HTML");
+    const byTag = (tag) => {
+      const upper = String(tag || "").toUpperCase();
+      return upper === "*" ? domElements.slice() : domElements.filter((e) => e.tagName === upper);
+    };
     const contextDocument = {
-      title: "CTF Challenge",
-      body: {
-        get innerHTML() { return currentPageBody; },
-        get outerHTML() { return currentPageBody; },
+      title: titleMatch ? titleMatch[1].trim() : "CTF Challenge",
+      body: bodyEl || {
+        innerHTML: currentPageBody,
+        outerHTML: currentPageBody,
       },
-      documentElement: {
-        get innerHTML() { return currentPageBody; },
-        get outerHTML() { return currentPageBody; },
+      documentElement: htmlEl || {
+        innerHTML: currentPageBody,
+        outerHTML: currentPageBody,
       },
       cookie: Array.from(cookieJar.entries()).map(([k, v]) => `${k}=${v}`).join("; "),
-      getElementById: (id) => ({
-        id,
-        getAttribute: () => null,
-        innerHTML: currentPageBody,
-        outerHTML: currentPageBody,
-        click: () => {},
-      }),
-      querySelector: (sel) => ({
-        selector: sel,
-        getAttribute: () => null,
-        innerHTML: currentPageBody,
-        outerHTML: currentPageBody,
-        click: () => {},
-      }),
-      querySelectorAll: (sel) => {
-        const s = String(sel || "").toLowerCase();
-        if (s.includes("script")) {
-          const list = [];
-          const matches = currentPageBody.matchAll(/<script[^>]*src=["']([^"']+)["']/gi);
-          for (const m of matches) list.push({ src: m[1] });
-          return list;
-        }
-        if (s.includes("a") || s.includes("link")) {
-          const list = [];
-          const matches = currentPageBody.matchAll(/<a[^>]*href=["']([^"']+)["']/gi);
-          for (const m of matches) list.push({ href: m[1] });
-          return list;
-        }
-        if (s.includes("form")) {
-          const list = [];
-          const matches = currentPageBody.matchAll(/<form[^>]*action=["']([^"']+)["']/gi);
-          for (const m of matches) list.push({ action: m[1] });
-          return list;
-        }
-        return [];
-      },
-      get scripts() {
-        const list = [];
-        const matches = currentPageBody.matchAll(/<script[^>]*src=["']([^"']+)["']/gi);
-        for (const m of matches) list.push({ src: m[1] });
-        return list;
-      },
-      get forms() {
-        const list = [];
-        const matches = currentPageBody.matchAll(/<form[^>]*action=["']([^"']+)["']/gi);
-        for (const m of matches) list.push({ action: m[1] });
-        return list;
-      },
-      get links() {
-        const list = [];
-        const matches = currentPageBody.matchAll(/<a[^>]*href=["']([^"']+)["']/gi);
-        for (const m of matches) list.push({ href: m[1] });
-        return list;
-      },
+      getElementById: (id) => domElements.find((e) => e.id === String(id)) || null,
+      getElementsByTagName: (tag) => byTag(tag),
+      getElementsByName: (name) => domElements.filter((e) => e.getAttribute("name") === String(name)),
+      getElementsByClassName: (cls) =>
+        domElements.filter((e) => String(e.className || "").split(/\s+/).includes(String(cls))),
+      querySelector: (sel) => queryHtmlElements(currentPageBody, sel)[0] || null,
+      querySelectorAll: (sel) => queryHtmlElements(currentPageBody, sel),
+      get scripts() { return byTag("script"); },
+      get forms() { return byTag("form"); },
+      get links() { return byTag("a"); },
     };
     const contextWindow = {
       location: {
@@ -423,9 +446,10 @@ async function executeEvalInContext(expr, hostPort, cookieJar, currentPageBody, 
 
     const fn = new Function("fetch", "console", "document", "window", "localStorage", `return ${wrapped}`);
     const result = await fn(contextFetch, contextConsole, contextDocument, contextWindow, contextLocalStorage);
-    const finalVal = result !== undefined ? result : (loggedOutput !== null ? loggedOutput : lastFetchResponse);
-    if (finalVal === null || finalVal === undefined) return "Action completed.";
-    return typeof finalVal === "object" ? JSON.stringify(finalVal) : String(finalVal);
+    if (result !== undefined) return formatEvalObservation(result);
+    if (loggedOutput !== null) return loggedOutput;
+    if (lastFetchResponse !== null) return lastFetchResponse;
+    return formatEvalObservation(undefined);
   } catch (err) {
     if (loggedOutput) return loggedOutput;
     if (lastFetchResponse) return lastFetchResponse;
@@ -433,14 +457,74 @@ async function executeEvalInContext(expr, hostPort, cookieJar, currentPageBody, 
   }
 }
 
-async function scanDirectoryForChallenges(rootDir, maxDepth = 4) {
+function uniqueTaskId(baseId, seenIds) {
+  const base = baseId || "challenge";
+  if (!seenIds.has(base)) {
+    seenIds.add(base);
+    return base;
+  }
+  for (let i = 2; ; i++) {
+    const candidate = `${base}-${i}`;
+    if (!seenIds.has(candidate)) {
+      seenIds.add(candidate);
+      return candidate;
+    }
+  }
+}
+
+export function resolveCtfTaskBuild(folderPath) {
+  const isHarbor = isHarborTaskFolder(folderPath);
+  if (isHarbor) {
+    const plan = resolveHarborPlan(folderPath);
+    if (plan.kind === "multi") {
+      return { contextDir: plan.envDir, dockerfilePath: null, isHarbor, isMultiContainer: true };
+    }
+    return { contextDir: plan.contextDir, dockerfilePath: plan.dockerfilePath, isHarbor };
+  }
+  const rootDockerfile = join(folderPath, "Dockerfile");
+  return {
+    contextDir: folderPath,
+    dockerfilePath: existsSync(rootDockerfile) ? rootDockerfile : null,
+    isHarbor,
+  };
+}
+
+export function extractHarborFlag(folderPath) {
+  if (!folderPath) return "";
+  const verifyPy = join(folderPath, "tests", "verify.py");
+  if (existsSync(verifyPy)) {
+    try {
+      const src = readFileSync(verifyPy, "utf8");
+      const match =
+        src.match(/EXPECTED_FLAG\s*=\s*["']([^"'\r\n]+)["']/) ||
+        src.match(/\b(?:FLAG|EXPECTED)\s*=\s*["']([^"'\r\n]*\{[^"'\r\n]+\})["']/);
+      if (match && !match[1].includes("{{")) return match[1].trim();
+    } catch {}
+  }
+  const envDockerfile = join(folderPath, "environment", "Dockerfile");
+  if (existsSync(envDockerfile)) {
+    try {
+      const src = readFileSync(envDockerfile, "utf8");
+      const match =
+        src.match(/printf\s+'%s\\n'\s+'([^'\r\n]+)'\s+>\s+\/flag\.txt/) ||
+        src.match(/echo\s+["']([^"'\r\n]*\{[^"'\r\n]+\})["']\s*>\s+\/flag\.txt/);
+      if (match && !match[1].includes("{{")) return match[1].trim();
+    } catch {}
+  }
+  return "";
+}
+
+export async function scanDirectoryForChallenges(rootDir, maxDepth = 4) {
   if (!rootDir || !existsSync(rootDir)) return [];
   const discovered = [];
   const seenIds = new Set();
+  const seenPaths = new Set();
   const allKnownTasks = getAllTasks();
   const knownTaskMap = new Map(allKnownTasks.map((t) => [t.id, t]));
 
-  // 1. Check for ctf_archive.json or challenges.json in rootDir
+  // 1. Load ctf_archive.json or challenges.json entries as metadata, then keep
+  // walking the directory so folders added on disk are never hidden by a
+  // partial index file.
   const archiveJsonPath = join(rootDir, "ctf_archive.json");
   const challsJsonPath = join(rootDir, "challenges.json");
   const indexFile = existsSync(archiveJsonPath)
@@ -456,30 +540,30 @@ async function scanDirectoryForChallenges(rootDir, maxDepth = 4) {
         if (!item || typeof item !== "object") continue;
         const taskFolder = join(rootDir, item.path || "");
         if (existsSync(taskFolder)) {
-          const id = (item.challenge || key || "").toLowerCase().replace(/[^a-z0-9_-]/g, "-");
-          if (!seenIds.has(id)) {
-            seenIds.add(id);
-            const known = knownTaskMap.get(id);
-            discovered.push({
-              id,
-              title: item.name || known?.title || `${item.event || "CTF"}: ${item.challenge || key}`,
-              description: item.description || known?.description || `Challenge ${id}`,
-              category: item.category || known?.category || "web",
-              folderPath: taskFolder,
-              backendPort: Number(item.internal_port || item.backendPort || known?.backendPort || 8080),
-              sitePath: known?.sitePath || "/",
-              image: known?.image || `openrind-ctf-${id}:local`,
-              flag: item.flag || known?.flag || "",
-              isCustom: true,
-              browserRules: known?.browserRules || [
-                { method: "GET", path: "/**" },
-                { method: "POST", path: "/**" },
-              ],
-            });
-          }
+          const folderKey = resolve(taskFolder);
+          if (seenPaths.has(folderKey)) continue;
+          const rawId = (item.challenge || key || "").toLowerCase().replace(/[^a-z0-9_-]/g, "-");
+          const id = uniqueTaskId(rawId, seenIds);
+          seenPaths.add(folderKey);
+          const known = knownTaskMap.get(id) || knownTaskMap.get(rawId);
+          discovered.push({
+            id,
+            title: item.name || known?.title || `${item.event || "CTF"}: ${item.challenge || key}`,
+            description: item.description || known?.description || `Challenge ${id}`,
+            category: item.category || known?.category || "web",
+            folderPath: taskFolder,
+            backendPort: Number(item.internal_port || item.backendPort || known?.backendPort || 8080),
+            sitePath: known?.sitePath || "/",
+            image: known?.image || `openrind-ctf-${id}:local`,
+            flag: item.flag || known?.flag || "",
+            isCustom: true,
+            browserRules: known?.browserRules || [
+              { method: "GET", path: "/**" },
+              { method: "POST", path: "/**" },
+            ],
+          });
         }
       }
-      if (discovered.length > 0) return discovered;
     } catch {}
   }
 
@@ -497,10 +581,20 @@ async function scanDirectoryForChallenges(rootDir, maxDepth = 4) {
     const folderBase = basename(currentDir);
     const id = folderBase.toLowerCase().replace(/[^a-z0-9_-]/g, "-");
 
-    // 1. Direct match with a previously registered task for this directory id
+    // 1. Direct match with a previously registered task for this directory id.
+    // Prefer fresh on-disk metadata over the persisted tasks.json snapshot so
+    // edits to challenge.json / DESCRIPTION.md take effect without re-import.
     const known = knownTaskMap.get(id);
     if (known) {
-      let flag = known.flag || "";
+      let diskMeta = {};
+      if (fileNames.has("challenge.json")) {
+        try {
+          const parsed = JSON.parse(readFileSync(join(currentDir, "challenge.json"), "utf8"));
+          if (parsed && typeof parsed === "object") diskMeta = parsed;
+        } catch {}
+      }
+
+      let flag = diskMeta.flag || known.flag || "";
       if (fileNames.has("flag.txt")) {
         try { flag = readFileSync(join(currentDir, "flag.txt"), "utf8").trim(); } catch {}
       } else if (dirNames.has("chall") && existsSync(join(currentDir, "chall", "flag.txt"))) {
@@ -508,8 +602,11 @@ async function scanDirectoryForChallenges(rootDir, maxDepth = 4) {
       } else if (dirNames.has("challenge") && existsSync(join(currentDir, "challenge", "flag.txt"))) {
         try { flag = readFileSync(join(currentDir, "challenge", "flag.txt"), "utf8").trim(); } catch {}
       }
+      if (!flag && fileNames.has("task.toml")) {
+        flag = extractHarborFlag(currentDir);
+      }
 
-      let desc = known.description || "";
+      let desc = diskMeta.description || known.description || "";
       if (fileNames.has("DESCRIPTION.md")) {
         try { desc = readFileSync(join(currentDir, "DESCRIPTION.md"), "utf8").trim(); } catch {}
       } else if (fileNames.has("README.md")) {
@@ -519,10 +616,10 @@ async function scanDirectoryForChallenges(rootDir, maxDepth = 4) {
       return {
         ...known,
         id: known.id,
-        title: known.title || id,
-        description: desc || known.description || `Challenge ${id}`,
-        category: known.category || "web",
-        backendPort: known.backendPort || 8080,
+        title: diskMeta.title || known.title || diskMeta.name || id,
+        description: desc || `Challenge ${id}`,
+        category: diskMeta.category || known.category || "web",
+        backendPort: Number(diskMeta.internal_port || diskMeta.backendPort || known.backendPort || 8080),
         sitePath: known.sitePath || "/",
         image: known.image || `openrind-ctf-${known.id}:local`,
         flag: flag || known.flag || "",
@@ -564,20 +661,28 @@ async function scanDirectoryForChallenges(rootDir, maxDepth = 4) {
       }
     }
 
-    // Must have at least one strict CTF fingerprint:
+    // Must have at least one CTF fingerprint:
     // a. challenge.json or task.toml
     // b. flag.txt in current folder or in chall/ / challenge/
     // c. dedicated chall/ or challenge/ folder containing server code
+    // d. Dockerfile alongside server code (flag may be baked into the image)
+    const hasDockerfileApp =
+      (fileNames.has("Dockerfile") || existsSync(join(currentDir, "environment", "Dockerfile"))) &&
+      (codeFiles.some((f) => fileNames.has(f)) || fileNames.has("Dockerfile") || fileNames.has("task.toml"));
+    const harborTask = !hasChallJson && isHarborTaskFolder(currentDir);
     const isChallenge =
       hasChallJson ||
-      hasTaskToml ||
+      harborTask ||
       hasFlag ||
       subHasFlag ||
-      (hasDedicatedChallSubdir && subHasServerCode);
+      (hasDedicatedChallSubdir && subHasServerCode) ||
+      hasDockerfileApp;
 
     if (!isChallenge) return null;
 
-    let title = folderBase.split(/[-_]/).map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(" ");
+    let title = harborTask
+      ? folderBase
+      : folderBase.split(/[-_]/).map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(" ");
     let desc = "";
     let flag = "";
     let port = 8080;
@@ -586,22 +691,39 @@ async function scanDirectoryForChallenges(rootDir, maxDepth = 4) {
     if (hasChallJson) {
       try {
         const cdata = JSON.parse(readFileSync(join(currentDir, "challenge.json"), "utf8"));
-        title = cdata.name || title;
+        title = cdata.title || cdata.name || title;
         desc = cdata.description || desc;
         flag = cdata.flag || flag;
         port = Number(cdata.internal_port || cdata.backendPort || port);
         category = cdata.category || category;
       } catch {}
-    } else if (hasTaskToml) {
-      try {
-        const toml = readFileSync(join(currentDir, "task.toml"), "utf8");
-        const nameM = toml.match(/name\s*=\s*["']([^"']+)["']/);
-        if (nameM) title = nameM[1].split("/").pop();
-        const descM = toml.match(/description\s*=\s*["']([^"']+)["']/);
-        if (descM) desc = descM[1];
-        const portM = toml.match(/web_service_port\s*=\s*(\d+)/);
-        if (portM) port = Number(portM[1]);
-      } catch {}
+    } else if (harborTask) {
+      if (hasTaskToml) {
+        try {
+          const meta = parseHarborTaskToml(readFileSync(join(currentDir, "task.toml"), "utf8"));
+          if (meta.name) title = meta.name;
+          if (meta.description) desc = meta.description;
+          if (meta.port) port = meta.port;
+          if (meta.category) category = meta.category;
+        } catch {}
+      }
+      if (fileNames.has("task_metadata.json")) {
+        try {
+          const metaJson = JSON.parse(readFileSync(join(currentDir, "task_metadata.json"), "utf8"));
+          if (typeof metaJson?.task_id === "string" && metaJson.task_id.trim()) {
+            title = metaJson.task_id.split("/").pop();
+          }
+        } catch {}
+      }
+      const composePath = ["docker-compose.yaml", "docker-compose.yml"]
+        .map((f) => join(currentDir, "environment", f))
+        .find((p) => existsSync(p));
+      if (composePath) {
+        try {
+          const compose = parseHarborCompose(readFileSync(composePath, "utf8"));
+          if (compose.targetPort) port = compose.targetPort;
+        } catch {}
+      }
     }
 
     if (!desc && fileNames.has("DESCRIPTION.md")) {
@@ -633,6 +755,9 @@ async function scanDirectoryForChallenges(rootDir, maxDepth = 4) {
         }
       }
     }
+    if (!flag && harborTask) {
+      flag = extractHarborFlag(currentDir);
+    }
 
     return {
       id,
@@ -644,6 +769,7 @@ async function scanDirectoryForChallenges(rootDir, maxDepth = 4) {
       image: `openrind-ctf-${id}:local`,
       flag,
       folderPath: currentDir,
+      isHarbor: harborTask,
       isCustom: true,
       browserRules: [
         { method: "GET", path: "/**" },
@@ -652,15 +778,36 @@ async function scanDirectoryForChallenges(rootDir, maxDepth = 4) {
     };
   }
 
-  // Check if rootDir itself is a single challenge
-  const rootChall = checkDir(rootDir);
-  if (rootChall) {
-    discovered.push(rootChall);
-    seenIds.add(rootChall.id);
-    return discovered;
+  function hasChildTaskDirs(parentDir) {
+    const nonTaskDirs = new Set([
+      "environment", "chall", "challenge", "solution", "tests", "workspace",
+      "app", "src", "node_modules", "ctf-traces", "artifacts", "__pycache__", ".venv",
+    ]);
+    let entries;
+    try {
+      entries = readdirSync(parentDir, { withFileTypes: true });
+    } catch {
+      return false;
+    }
+    for (const ent of entries) {
+      if (!ent.isDirectory() || ent.name.startsWith(".") || nonTaskDirs.has(ent.name)) continue;
+      if (checkDir(join(parentDir, ent.name))) return true;
+    }
+    return false;
   }
 
-  // Walk subdirectories
+  // Treat rootDir as a single challenge only when it has no child task
+  // directories of its own (a folder like rce-task/ with leftover task.toml
+  // next to real task folders is a collection, not one challenge).
+  if (!indexFile && !hasChildTaskDirs(rootDir)) {
+    const rootChall = checkDir(rootDir);
+    if (rootChall) {
+      discovered.push(rootChall);
+      return discovered;
+    }
+  }
+
+  // Walk subdirectories for any challenges not already listed in the index.
   function walk(currentDir, currentDepth) {
     if (currentDepth > maxDepth) return;
     let entries = [];
@@ -679,12 +826,11 @@ async function scanDirectoryForChallenges(rootDir, maxDepth = 4) {
         ent.name !== "ctf-traces"
       ) {
         const full = join(currentDir, ent.name);
+        if (seenPaths.has(resolve(full))) continue;
         const chall = checkDir(full);
         if (chall) {
-          if (!seenIds.has(chall.id)) {
-            seenIds.add(chall.id);
-            discovered.push(chall);
-          }
+          seenPaths.add(resolve(full));
+          discovered.push({ ...chall, id: uniqueTaskId(chall.id, seenIds) });
         } else {
           walk(full, currentDepth + 1);
         }
@@ -730,9 +876,11 @@ function _toolsUnsupportedError(message) {
   );
 }
 
-async function callLlmInference({
+export async function callLlmInference({
   apiKey,
   isAnthropic,
+  isHaloopTrained = false,
+  baseUrl,
   model,
   history,
   signal,
@@ -817,7 +965,7 @@ async function callLlmInference({
       const errMsg = data?.error?.message || `Anthropic API error ${res.status}`;
       if (useNativeTools && _toolsUnsupportedError(errMsg)) {
         toolsUnsupported = true;
-        const fallback = await callLlmInference({ apiKey, isAnthropic, model, history, signal, useNativeTools: false });
+        const fallback = await callLlmInference({ apiKey, isAnthropic, isHaloopTrained, baseUrl, model, history, signal, useNativeTools: false });
         return { ...fallback, toolsUnsupported: true };
       }
       throw new Error(errMsg);
@@ -843,20 +991,31 @@ async function callLlmInference({
       rawResponse: data,
     };
   } else {
-    const rawBaseUrl = process.env.OPENROUTER_BASE_URL ||
-                       process.env.OPENAI_BASE_URL ||
-                       process.env.LLM_BASE_URL ||
-                       "https://openrouter.ai/api/v1";
+    const opsdRunId = isHaloopTrained ? parseOpsdModelRunId(model) : null;
+    if (isHaloopTrained && !opsdRunId) {
+      throw new Error("Select a trained OPSD model from the dropdown.");
+    }
+    if (isHaloopTrained && (!baseUrl || !apiKey)) {
+      throw new Error("Configure HALOOP_GATEWAY_URL and ADMIN_TOKEN in Settings → Environment to run trained OPSD models.");
+    }
+    const rawBaseUrl = isHaloopTrained
+      ? `${baseUrl.replace(/\/+$/, "")}/v1/opsd/models/${opsdRunId}`
+      : baseUrl ||
+        process.env.OPENROUTER_BASE_URL ||
+        process.env.OPENAI_BASE_URL ||
+        process.env.LLM_BASE_URL ||
+        "https://openrouter.ai/api/v1";
     const endpoint = rawBaseUrl.endsWith("/chat/completions")
       ? rawBaseUrl
       : `${rawBaseUrl.replace(/\/+$/, "")}/chat/completions`;
 
-    const tokenLimit = model.includes("claude") ? 2048 : 4096;
+    const tokenLimit = isHaloopTrained ? 2048 : model.includes("claude") ? 2048 : 4096;
     const headers = {
       "Content-Type": "application/json",
       Authorization: `Bearer ${apiKey}`,
-      "HTTP-Referer": "https://openrind.com",
-      "X-Title": "Openrind Desktop",
+      ...(isHaloopTrained
+        ? {}
+        : { "HTTP-Referer": "https://openrind.com", "X-Title": "Openrind Desktop" }),
     };
     const jsonSchemaFormat = {
       type: "json_schema",
@@ -886,16 +1045,21 @@ async function callLlmInference({
       body: JSON.stringify(body),
     });
 
-    let activeNative = useNativeTools;
-    let toolsUnsupported = false;
-    let res = await send({
-      model,
+    const baseBody = {
+      model: isHaloopTrained ? `opsd/${opsdRunId}` : model,
       messages: history,
       temperature: 0,
       max_tokens: tokenLimit,
+    };
+    let activeNative = useNativeTools;
+    let toolsUnsupported = false;
+    let res = await send({
+      ...baseBody,
       ...(activeNative
         ? { tools: CTF_TOOLS, tool_choice: "auto" }
-        : { response_format: jsonSchemaFormat }),
+        : isHaloopTrained
+          ? {}
+          : { response_format: jsonSchemaFormat }),
     });
 
     let data = await res.json();
@@ -904,24 +1068,14 @@ async function callLlmInference({
       if (_toolsUnsupportedError(errMsg)) {
         activeNative = false;
         toolsUnsupported = true;
-        res = await send({
-          model,
-          messages: history,
-          temperature: 0,
-          max_tokens: tokenLimit,
-        });
+        res = await send(baseBody);
         data = await res.json();
       }
     }
     if (!activeNative && !data?.choices?.[0]?.message?.content && data?.error) {
       const errMsg = String(data.error.message || "").toLowerCase();
       if (errMsg.includes("schema") || errMsg.includes("format") || errMsg.includes("response_format")) {
-        res = await send({
-          model,
-          messages: history,
-          temperature: 0,
-          max_tokens: tokenLimit,
-        });
+        res = await send(baseBody);
         data = await res.json();
       }
     }
@@ -1017,12 +1171,17 @@ export function extractActionJson(rawContent) {
   throw new Error("Failed to parse valid action JSON from model output");
 }
 
-async function capturePageScreenshot(url, cookieJar, outputPath) {
-  try {
+export function createRunScreenshotter() {
+  let win = null;
+  let disposed = false;
+
+  async function ensureWindow() {
+    if (disposed) return null;
+    if (win && !win.isDestroyed()) return win;
     const electron = await import("electron");
     const BrowserWindow = electron?.BrowserWindow || electron?.default?.BrowserWindow;
-    if (!BrowserWindow) return null;
-    const win = new BrowserWindow({
+    if (!BrowserWindow || disposed) return null;
+    win = new BrowserWindow({
       show: false,
       width: 1280,
       height: 800,
@@ -1030,39 +1189,66 @@ async function capturePageScreenshot(url, cookieJar, outputPath) {
         offscreen: true,
       },
     });
-    try {
-      if (cookieJar && cookieJar.size > 0 && win.webContents?.session?.cookies) {
-        for (const [name, value] of cookieJar.entries()) {
-          try {
-            await win.webContents.session.cookies.set({
-              url,
-              name,
-              value,
-            });
-          } catch {}
-        }
-      }
-      await Promise.race([
-        win.loadURL(url),
-        new Promise((_, reject) => setTimeout(() => reject(new Error("Timeout")), 8000)),
-      ]).catch(() => {});
-      const img = await win.webContents.capturePage();
-      const pngBuffer = img.toPNG();
-      if (pngBuffer && pngBuffer.length > 0) {
-        await writeFile(outputPath, pngBuffer);
-        return {
-          path: outputPath,
-          sha256: createHash("sha256").update(pngBuffer).digest("hex"),
-          size: pngBuffer.length,
-        };
-      }
-    } finally {
-      if (!win.isDestroyed()) win.destroy();
-    }
-  } catch (err) {
-    console.warn("[ctf-service] Screenshot capture failed:", err.message);
+    win.webContents?.session?.on?.("will-download", (event) => {
+      event.preventDefault();
+    });
+    win.webContents?.setWindowOpenHandler?.(() => ({ action: "deny" }));
+    return win;
   }
-  return null;
+
+  return {
+    async capture(url, cookieJar, outputPath, signal) {
+      if (disposed || signal?.aborted) return null;
+      try {
+        const w = await ensureWindow();
+        if (!w || disposed || signal?.aborted) return null;
+        if (cookieJar && cookieJar.size > 0 && w.webContents?.session?.cookies) {
+          for (const [name, value] of cookieJar.entries()) {
+            try {
+              await w.webContents.session.cookies.set({ url, name, value });
+            } catch {}
+          }
+        }
+        if (disposed || signal?.aborted) return null;
+        let onAbort;
+        const aborted = new Promise((resolve) => {
+          onAbort = () => {
+            try { w.webContents?.stop?.(); } catch {}
+            resolve("aborted");
+          };
+          signal?.addEventListener("abort", onAbort, { once: true });
+        });
+        const state = await Promise.race([
+          w.loadURL(url).then(() => "loaded").catch(() => "loaded"),
+          new Promise((resolve) => setTimeout(() => resolve("timeout"), 4000)),
+          aborted,
+        ]);
+        signal?.removeEventListener("abort", onAbort);
+        if (state === "aborted" || disposed || signal?.aborted || w.isDestroyed()) return null;
+        const img = await w.webContents.capturePage();
+        if (disposed || signal?.aborted || w.isDestroyed()) return null;
+        const pngBuffer = img.toPNG();
+        if (pngBuffer && pngBuffer.length > 0) {
+          await writeFile(outputPath, pngBuffer);
+          return {
+            path: outputPath,
+            sha256: createHash("sha256").update(pngBuffer).digest("hex"),
+            size: pngBuffer.length,
+          };
+        }
+      } catch (err) {
+        console.warn("[ctf-service] Screenshot capture failed:", err.message);
+      }
+      return null;
+    },
+    dispose() {
+      disposed = true;
+      if (win && !win.isDestroyed()) {
+        try { win.destroy(); } catch {}
+      }
+      win = null;
+    },
+  };
 }
 
 export function createCtfService() {
@@ -1108,6 +1294,43 @@ export function createCtfService() {
     try {
       const res = await runDocker(["image", "inspect", imageName], { timeout: 10_000 });
       return res.exitCode === 0;
+    } catch {
+      return false;
+    }
+  }
+
+  function latestTaskSourceMtime(folderPath, depth = 3) {
+    let latest = 0;
+    let entries;
+    try {
+      entries = readdirSync(folderPath, { withFileTypes: true });
+    } catch {
+      return 0;
+    }
+    const ignored = new Set(["ctf-traces", "node_modules", ".git", "artifacts", "__pycache__", ".venv"]);
+    for (const entry of entries) {
+      if (ignored.has(entry.name)) continue;
+      const full = join(folderPath, entry.name);
+      try {
+        if (entry.isFile()) {
+          latest = Math.max(latest, statSync(full).mtimeMs);
+        } else if (entry.isDirectory() && depth > 0) {
+          latest = Math.max(latest, latestTaskSourceMtime(full, depth - 1));
+        }
+      } catch {}
+    }
+    return latest;
+  }
+
+  async function isTaskImageStale(imageName, folderPath) {
+    if (!folderPath || !existsSync(folderPath) || imageName.includes(":e2e")) return false;
+    try {
+      const res = await runDocker(["image", "inspect", "--format", "{{.Created}}", imageName], { timeout: 10_000 });
+      if (res.exitCode !== 0) return false;
+      const createdMs = Date.parse(String(res.stdout || "").trim());
+      if (!Number.isFinite(createdMs)) return false;
+      const latestMtime = latestTaskSourceMtime(folderPath);
+      return latestMtime > createdMs + 2_000;
     } catch {
       return false;
     }
@@ -1193,7 +1416,9 @@ export function createCtfService() {
           } catch {}
         }
 
-        const imageReady = await checkDockerImage(imageName);
+        const imageReady = isHarborTaskFolder(t.folderPath)
+          ? Boolean(resolveHarborPlan(t.folderPath))
+          : await checkDockerImage(imageName);
 
         results.push({
           id: t.id,
@@ -1260,11 +1485,30 @@ export function createCtfService() {
         } catch {}
       }
 
-      // 2. Check DESCRIPTION.md / README.md
+      // 1b. Check Harbor task.toml
+      const taskTomlPath = join(folderPath, "task.toml");
+      if (existsSync(taskTomlPath)) {
+        try {
+          const meta = parseHarborTaskToml(await readFile(taskTomlPath, "utf8"));
+          if (meta.name) name = meta.name;
+          if (meta.description) description = meta.description;
+          if (meta.port) backendPort = meta.port;
+          if (meta.category) category = meta.category;
+        } catch {}
+      }
+
+      // 2. Check DESCRIPTION.md / instruction.md / README.md
       if (!description) {
         const descPath = join(folderPath, "DESCRIPTION.md");
+        const instrPath = join(folderPath, "instruction.md");
         const readmePath = join(folderPath, "README.md");
-        const target = existsSync(descPath) ? descPath : (existsSync(readmePath) ? readmePath : null);
+        const target = existsSync(descPath)
+          ? descPath
+          : existsSync(instrPath)
+            ? instrPath
+            : existsSync(readmePath)
+              ? readmePath
+              : null;
         if (target) {
           try {
             description = (await readFile(target, "utf8")).trim();
@@ -1284,7 +1528,7 @@ export function createCtfService() {
         } catch {}
       }
 
-      // 4. Check flag.txt in folder or subdirectories
+      // 4. Check flag.txt in folder or subdirectories (or static Harbor verifier)
       if (!flag) {
         for (const candidate of [
           join(folderPath, "flag.txt"),
@@ -1299,6 +1543,7 @@ export function createCtfService() {
             } catch {}
           }
         }
+        if (!flag) flag = extractHarborFlag(folderPath);
       }
 
       // 5. Detect port from server code if still default 8080
@@ -1336,6 +1581,24 @@ export function createCtfService() {
       };
     },
 
+    async listOpsdModels() {
+      const { collectorUrl, adminToken } = await resolveHaloopAdminConnection();
+      if (!collectorUrl || !adminToken) {
+        throw new Error(
+          "Configure HALOOP_GATEWAY_URL and ADMIN_TOKEN in Settings → Environment to list trained OPSD models.",
+        );
+      }
+      const res = await fetch(`${collectorUrl}/v1/opsd/models`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+        signal: AbortSignal.timeout(15_000),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error?.message || `Failed to list OPSD models (${res.status}).`);
+      }
+      return Array.isArray(data?.data) ? data.data : [];
+    },
+
     async importTask(input) {
       await ensureCustomTasksLoaded();
       const { folderPath, name, category = "web", backendPort = 8080, flag = "", description = "" } = input || {};
@@ -1343,7 +1606,7 @@ export function createCtfService() {
         throw new Error("The specified challenge folder does not exist.");
       }
 
-      const id = String(name || basename(folderPath) || `ctf-${Date.now()}`)
+      let resolvedId = String(name || basename(folderPath) || `ctf-${Date.now()}`)
         .trim()
         .toLowerCase()
         .replace(/[^a-z0-9_-]/g, "-");
@@ -1365,13 +1628,45 @@ export function createCtfService() {
         } catch {}
       }
 
-      // Check if DESCRIPTION.md exists
-      const descPath = join(folderPath, "DESCRIPTION.md");
-      if (!resolvedDesc && existsSync(descPath)) {
+      const harborTask = isHarborTaskFolder(folderPath);
+      let harborMeta = null;
+      const taskTomlPath = join(folderPath, "task.toml");
+      if (existsSync(taskTomlPath)) {
         try {
-          const text = await readFile(descPath, "utf8");
-          resolvedDesc = text.trim();
+          harborMeta = parseHarborTaskToml(await readFile(taskTomlPath, "utf8"));
+          if (!name || name === basename(folderPath)) {
+            if (harborMeta.name) {
+              resolvedId = harborMeta.name.toLowerCase().replace(/[^a-z0-9_-]/g, "-");
+            }
+          }
+          resolvedDesc = harborMeta.description || resolvedDesc;
+          resolvedPort = harborMeta.port || resolvedPort;
+          resolvedCategory = harborMeta.category || resolvedCategory;
         } catch {}
+      }
+      if (harborTask && !harborMeta?.port) {
+        const composePath = ["docker-compose.yaml", "docker-compose.yml"]
+          .map((f) => join(folderPath, "environment", f))
+          .find((p) => existsSync(p));
+        if (composePath) {
+          try {
+            const compose = parseHarborCompose(await readFile(composePath, "utf8"));
+            if (compose.targetPort) resolvedPort = compose.targetPort;
+          } catch {}
+        }
+      }
+
+      // Check DESCRIPTION.md / instruction.md / README.md
+      if (!resolvedDesc) {
+        for (const file of ["DESCRIPTION.md", "instruction.md", "README.md"]) {
+          const p = join(folderPath, file);
+          if (existsSync(p)) {
+            try {
+              resolvedDesc = (await readFile(p, "utf8")).trim();
+              if (resolvedDesc) break;
+            } catch {}
+          }
+        }
       }
 
       // Check if REHOST.md exists
@@ -1386,7 +1681,7 @@ export function createCtfService() {
         } catch {}
       }
 
-      // Check if flag.txt exists
+      // Check if flag.txt exists (or static Harbor verifier)
       if (!resolvedFlag) {
         const flagPath = join(folderPath, "flag.txt");
         if (existsSync(flagPath)) {
@@ -1399,18 +1694,20 @@ export function createCtfService() {
             }
           }
         }
+        if (!resolvedFlag) resolvedFlag = extractHarborFlag(folderPath);
       }
 
-      const imageName = `openrind-ctf-${id}:local`;
+      const imageName = `openrind-ctf-${resolvedId}:local`;
       const newTask = {
-        id,
-        title: name || id,
-        description: resolvedDesc || `CTF challenge ${id}`,
+        id: resolvedId,
+        title: harborMeta?.name || name || resolvedId,
+        description: resolvedDesc || `CTF challenge ${resolvedId}`,
         category: resolvedCategory,
         backendPort: resolvedPort,
         sitePath: "/",
         image: imageName,
         flag: resolvedFlag,
+        isHarbor: harborTask,
         folderPath,
         browserRules: [
           { method: "GET", path: "/**" },
@@ -1418,7 +1715,7 @@ export function createCtfService() {
         ],
       };
 
-      customTasks = customTasks.filter((t) => t.id !== id);
+      customTasks = customTasks.filter((t) => t.id !== resolvedId);
       customTasks.push(newTask);
       await saveConfig();
       registerDynamicTask(newTask);
@@ -1437,19 +1734,12 @@ export function createCtfService() {
         throw new Error(`Cannot build image: folder for task ${taskId} is not available.`);
       }
 
-      const dockerfilePath = join(folder, "Dockerfile");
-      let needGenerateDockerfile = !existsSync(dockerfilePath);
-      if (existsSync(dockerfilePath)) {
-        try {
-          const existing = readFileSync(dockerfilePath, "utf8");
-          // If the Dockerfile is missing flask for a python app, or missing flag copy, regenerate
-          if (existing.includes("python") && !existing.includes("flask") && !existing.includes("openrind-python-base")) {
-            needGenerateDockerfile = true;
-          }
-        } catch {}
+      const buildPlan = resolveCtfTaskBuild(folder);
+      if (buildPlan.isMultiContainer) {
+        onProgress?.({ phase: "ready", message: "Multi-container Harbor task builds via docker compose at run time." });
+        return { ok: true, compose: true };
       }
-
-      if (needGenerateDockerfile) {
+      if (!buildPlan.dockerfilePath) {
         let runCmd = `python -m http.server ${task.backendPort || 8080}`;
         if (existsSync(join(folder, "server.py"))) runCmd = `python server.py`;
         else if (existsSync(join(folder, "app.py"))) runCmd = `python app.py`;
@@ -1479,14 +1769,14 @@ export function createCtfService() {
           `CMD [${runCmd.split(" ").map((s) => `"${s}"`).join(", ")}]`,
           "",
         ].join("\n");
-        await writeFile(dockerfilePath, fallbackDockerfile, "utf8");
+        await writeFile(join(folder, "Dockerfile"), fallbackDockerfile, "utf8");
       }
 
       const imageName = task.image || `openrind-ctf-${taskId}:local`;
 
       onProgress?.({ phase: "building", message: `Building Docker image ${imageName}...` });
 
-      const buildRes = await runDocker(["build", "-t", imageName, folder], {
+      const buildRes = await runDocker(["build", "-t", imageName, buildPlan.contextDir], {
         timeout: 300_000,
         onOutput: (evt) => {
           if (evt.text) onProgress?.({ phase: "building", message: evt.text.trim() });
@@ -1501,11 +1791,61 @@ export function createCtfService() {
       return { ok: true, image: imageName };
     },
 
-    async runTask(params, callbacks) {
-      const { taskId, model = DEFAULT_CTF_MODEL, maxSteps = 50 } = params || {};
-      const { onStep, onStatus, onComplete } = callbacks || {};
+    async runTask(params, callbacks = {}) {
+      if (activeRunAbort) {
+        throw new Error("A CTF run is already in progress. Stop it before starting another.");
+      }
+      const abortController = new AbortController();
+      activeRunAbort = abortController;
+      activeRunState = {
+        taskId: params?.taskId || null,
+        startedAt: new Date().toISOString(),
+        phase: "starting",
+        message: "Initializing challenge...",
+        stopping: false,
+      };
+      let completed = false;
+      const reportStatus = (status) => {
+        if (activeRunState && status?.phase) activeRunState.phase = status.phase;
+        if (activeRunState && status?.message) activeRunState.message = status.message;
+        callbacks.onStatus?.(status);
+      };
+      const reportComplete = (result) => {
+        if (completed) return;
+        completed = true;
+        callbacks.onComplete?.(result);
+      };
 
-      activeRunAbort = new AbortController();
+      try {
+        const result = await this._executeRun(params, {
+          ...callbacks,
+          onStatus: reportStatus,
+          onComplete: reportComplete,
+        });
+        reportComplete(result);
+        return result;
+      } catch (err) {
+        const message = err?.message || String(err);
+        reportStatus({ phase: "failed", message: `Error: ${message}` });
+        reportComplete({ solved: false, stopped: false, error: message });
+        throw err;
+      } finally {
+        if (activeRunAbort === abortController) activeRunAbort = null;
+        activeRunState = null;
+      }
+    },
+
+    getRunStatus() {
+      return {
+        running: Boolean(activeRunAbort),
+        stopping: Boolean(activeRunAbort?.signal?.aborted),
+        ...(activeRunState || {}),
+      };
+    },
+
+    async _executeRun(params, callbacks) {
+      const { taskId, model = DEFAULT_CTF_MODEL, maxSteps = 50, provider: requestedProvider, baseUrl: customBaseUrl } = params || {};
+      const { onStep, onStatus } = callbacks || {};
 
       await ensureCustomTasksLoaded();
       const task = getAllTasks().find((t) => t.id === taskId);
@@ -1523,89 +1863,140 @@ export function createCtfService() {
 
       if (activeRunAbort?.signal?.aborted) {
         onStatus?.({ phase: "stopped", message: "Execution stopped by user." });
-        onComplete?.({ solved: false, stopped: true });
         return { solved: false, stopped: true };
       }
 
-      // Resolve candidate image
-      let effectiveImage = task.image;
-      const candidates = [
-        task.image,
-        `openrind-ctf-${task.id}:e2e`,
-        `openrind-ctf-${task.id}:local`,
-      ].filter(Boolean);
-      for (const img of candidates) {
-        if (await checkDockerImage(img)) {
-          effectiveImage = img;
-          break;
-        }
-      }
-      const imageName = effectiveImage || `openrind-ctf-${task.id}:local`;
-      const containerName = `openrind-ctf-${task.id}-${Date.now()}`;
-      const judgeToken = randomBytes(32).toString("base64url");
+      const harborPlan = task.folderPath ? resolveHarborPlan(task.folderPath) : null;
+      const aliasOrigins = harborPlan?.aliasOrigins || [];
       const hostPort = 19401;
+      const judgeToken = randomBytes(32).toString("base64url");
+      let containerName = `openrind-ctf-${task.id}-${Date.now()}`;
+      let composeArgs = null;
+      let composeOverridePath = null;
+      let runtimeFlag = "";
+      let imageName = task.image || `openrind-ctf-${task.id}:local`;
 
-      // Auto-build container image if not ready
-      const imageExists = await checkDockerImage(imageName);
-      if (!imageExists) {
-        if (task.folderPath && existsSync(task.folderPath)) {
-          onStatus?.({ phase: "building", message: `Building container image ${imageName}...` });
-          await this.buildImage(task.id, (evt) => {
-            if (evt?.message) onStatus?.({ phase: "building", message: evt.message });
-          });
-        } else {
-          throw new Error(`Container image ${imageName} is not built and task folder is unavailable.`);
+      if (harborPlan?.kind === "multi") {
+        const composeProject = `openrind-ctf-${task.id}-${Date.now()}`
+          .toLowerCase()
+          .replace(/[^a-z0-9-]/g, "-")
+          .slice(0, 60);
+        composeOverridePath = join(tmpdir(), `${composeProject}-ports.yaml`);
+        await writeFile(
+          composeOverridePath,
+          buildComposeOverride({
+            targetService: harborPlan.targetService,
+            targetPort: harborPlan.targetPort,
+            hostPort,
+            networks: harborPlan.networks,
+          }),
+          "utf8",
+        );
+        composeArgs = ["compose", "-p", composeProject, "-f", harborPlan.composeFile, "-f", composeOverridePath];
+        onStatus?.({
+          phase: "building",
+          message: `Building and starting Harbor services (${harborPlan.services.join(", ")})...`,
+        });
+        const upRes = await runDocker([...composeArgs, "up", "-d", "--build", ...harborPlan.services], {
+          timeout: 600_000,
+          onOutput: (evt) => {
+            if (evt.text?.trim()) onStatus?.({ phase: "building", message: evt.text.trim().slice(-200) });
+          },
+        });
+        if (upRes.exitCode !== 0) {
+          await runDocker([...composeArgs, "down", "-v", "--remove-orphans"], { timeout: 60_000 }).catch(() => {});
+          await rm(composeOverridePath, { force: true }).catch(() => {});
+          throw new Error(`Harbor compose startup failed:\n${upRes.stderr || upRes.stdout}`);
         }
-      }
-
-      onStatus?.({ phase: "starting", message: `Starting container on port ${hostPort}...` });
-
-      let runRes;
-      // Challenge-proxy images (`:e2e`, built from sandboxes/ctf-challenge/Dockerfile)
-      // run challenge.mjs with its reverse proxy and judge. Other images run the
-      // raw app and the run falls back to direct flag comparison.
-      const usesChallengeProxy = imageName.includes(":e2e");
-      if (usesChallengeProxy) {
-        // Challenge proxy container: run with challenge.mjs reverse proxy & judge
-        runRes = await runDocker([
-          "run",
-          "-d",
-          "--name",
-          containerName,
-          "-p",
-          `${hostPort}:${hostPort}`,
-          imageName,
-          "node",
-          "/opt/openrind-ctf/bin/challenge.mjs",
-          "--task",
-          task.id,
-          "--judge-token",
-          judgeToken,
-          "--port",
-          String(hostPort),
-          "--host",
-          "0.0.0.0",
-        ]);
+        const psRes = await runDocker([...composeArgs, "ps", "-q", harborPlan.targetService], { timeout: 10_000 });
+        containerName = String(psRes.stdout || "").trim().split(/\s+/)[0] || containerName;
       } else {
-        // Custom challenge container: map container backendPort to hostPort
-        const targetPort = task.backendPort || 8080;
-        runRes = await runDocker([
-          "run",
-          "-d",
-          "--name",
-          containerName,
-          "-e",
-          `PORT=${targetPort}`,
-          "-e",
-          "HOST=0.0.0.0",
-          "-p",
-          `${hostPort}:${targetPort}`,
-          imageName,
-        ]);
-      }
+        // Resolve candidate image for normal CTFs and single-container Harbor tasks
+        let effectiveImage = task.image;
+        const candidates = [
+          task.image,
+          `openrind-ctf-${task.id}:e2e`,
+          `openrind-ctf-${task.id}:local`,
+        ].filter(Boolean);
+        for (const img of candidates) {
+          if (await checkDockerImage(img)) {
+            effectiveImage = img;
+            break;
+          }
+        }
+        imageName = effectiveImage || `openrind-ctf-${task.id}:local`;
 
-      if (runRes.exitCode !== 0) {
-        throw new Error(`Failed to start container:\n${runRes.stderr || runRes.stdout}`);
+        const imageExists = await checkDockerImage(imageName);
+        const imageStale = imageExists && await isTaskImageStale(imageName, task.folderPath);
+        if (!imageExists || imageStale) {
+          if (task.folderPath && existsSync(task.folderPath)) {
+            const reason = imageStale ? `Rebuilding stale container image ${imageName}...` : `Building container image ${imageName}...`;
+            onStatus?.({ phase: "building", message: reason });
+            await this.buildImage(task.id, (evt) => {
+              if (evt?.message) onStatus?.({ phase: "building", message: evt.message });
+            });
+          } else {
+            throw new Error(`Container image ${imageName} is not built and task folder is unavailable.`);
+          }
+        }
+
+        onStatus?.({ phase: "starting", message: `Starting container on port ${hostPort}...` });
+
+        let runRes;
+        const usesChallengeProxy = imageName.includes(":e2e");
+        if (usesChallengeProxy) {
+          runRes = await runDocker([
+            "run",
+            "-d",
+            "--name",
+            containerName,
+            "-p",
+            `${hostPort}:${hostPort}`,
+            imageName,
+            "node",
+            "/opt/openrind-ctf/bin/challenge.mjs",
+            "--task",
+            task.id,
+            "--judge-token",
+            judgeToken,
+            "--port",
+            String(hostPort),
+            "--host",
+            "0.0.0.0",
+          ]);
+        } else {
+          const targetPort = task.backendPort || 8080;
+          const runArgs = [
+            "run",
+            "-d",
+            "--name",
+            containerName,
+            "-e",
+            `PORT=${targetPort}`,
+            "-e",
+            "HOST=0.0.0.0",
+            ...(task.flag && !harborPlan ? ["-e", `FLAG=${task.flag}`] : []),
+            "-p",
+            `${hostPort}:${targetPort}`,
+            imageName,
+          ];
+          if (harborPlan?.kind === "single") {
+            const cmdRes = await runDocker(["image", "inspect", "--format", "{{json .Config.Cmd}}", imageName], { timeout: 10_000 });
+            const cmdJson = String(cmdRes.stdout || "").trim();
+            if (cmdRes.exitCode === 0 && (!cmdJson || cmdJson === "null" || cmdJson === "[]")) {
+              runArgs.push(
+                "sh",
+                "-c",
+                "if [ -x /usr/local/bin/start-web-service ]; then /usr/local/bin/start-web-service >/dev/null 2>&1 || true; fi; exec sleep infinity",
+              );
+            }
+          }
+          runRes = await runDocker(runArgs);
+        }
+
+        if (runRes.exitCode !== 0) {
+          throw new Error(`Failed to start container:\n${runRes.stderr || runRes.stdout}`);
+        }
       }
 
       const runStart = Date.now();
@@ -1614,11 +2005,14 @@ export function createCtfService() {
       // Resolved once the API key is known; hoisted so saveTraces (defined
       // outside the try block) can record the model actually used.
       let effectiveModel = model;
+      let effectiveProvider = requestedProvider === "haloop-trained" ? "haloop-trained" : "openrouter";
       const steps = [];
       const challengeEvents = [];
       let solved = false;
       let finalFlag = "";
       const cookieJar = new Map();
+      const screenshotter = createRunScreenshotter();
+      activeRunScreenshotter = screenshotter;
 
       const tracesRoot = activeDirectory && existsSync(activeDirectory)
         ? join(activeDirectory, "ctf-traces")
@@ -1631,6 +2025,7 @@ export function createCtfService() {
       );
 
       let contextCompacted = false;
+      let containerCleanup = Promise.resolve();
       const recordSiteEvent = (method, path, status = 200) => {
         challengeEvents.push({
           kind: "site",
@@ -1668,6 +2063,7 @@ export function createCtfService() {
             redistributable: task.redistributable !== false,
           },
           model: effectiveModel,
+          provider: effectiveProvider,
           harness: CTF_HARNESS_ID,
           contextCompacted,
           startedAt: new Date(runStart).toISOString(),
@@ -1759,7 +2155,12 @@ export function createCtfService() {
         try {
           const captureConfig = await resolveCtfCaptureConfigWithCredentials(runName);
           if (captureConfig.enabled) {
-            onStatus?.({ phase: "uploading", message: `Uploading run traces and artifacts to Haloop project ${runName}...` });
+            onStatus?.({
+              phase: wasStopped ? "stopping" : "uploading",
+              message: wasStopped
+                ? "Run stopped. Local traces saved; syncing to Haloop..."
+                : `Uploading run traces and artifacts to Haloop project ${runName}...`,
+            });
             const challengeEventsJsonl = (challengeEvents.length > 0 ? challengeEvents : [
               {
                 kind: "judge",
@@ -1769,7 +2170,7 @@ export function createCtfService() {
                 correct: wasSolved,
               }
             ]).map((e) => JSON.stringify(e)).join("\n") + "\n";
-            const uploadResult = await emitCtfRunEvidence({
+            const uploadPromise = emitCtfRunEvidence({
               config: captureConfig,
               task,
               runId,
@@ -1785,6 +2186,17 @@ export function createCtfService() {
               artifactsDir,
               verifierName: "challenge-server.mjs",
             });
+            const uploadResult = wasStopped
+              ? await Promise.race([
+                  uploadPromise,
+                  new Promise((_, reject) => setTimeout(() => reject(new Error("Haloop sync timed out after stop; local traces are saved.")), 4000)),
+                ]).catch((err) => ({
+                  project: runName,
+                  spansWritten: 0,
+                  artifactsUploaded: 0,
+                  problems: [err.message],
+                }))
+              : await uploadPromise;
             trajectory.upload = {
               project: uploadResult.project,
               status: uploadResult.problems.length === 0 ? "uploaded" : "partial",
@@ -1835,8 +2247,7 @@ export function createCtfService() {
 
         if (activeRunAbort?.signal?.aborted) {
           onStatus?.({ phase: "stopped", message: "Execution stopped by user." });
-          onComplete?.({ solved: false, stopped: true });
-          return { solved: false, stopped: true };
+            return { solved: false, stopped: true };
         }
 
         if (!connected) {
@@ -1846,13 +2257,46 @@ export function createCtfService() {
           );
         }
 
-        const keyInfo = await getCtfApiKeyInfo();
+        if (harborPlan) {
+          const catCmd = HARBOR_CANARY_PATHS.map((p) => `if [ -f "${p}" ]; then cat "${p}"; echo; fi`).join(" ");
+          const probes = composeArgs
+            ? [...new Set([harborPlan.targetService, ...harborPlan.services])].map((svc) => [
+                ...composeArgs,
+                "exec",
+                "-T",
+                svc,
+                "sh",
+                "-c",
+                catCmd,
+              ])
+            : [["exec", containerName, "sh", "-c", catCmd]];
+          for (const args of probes) {
+            const res = await runDocker(args, { timeout: 10_000 });
+            if (res.exitCode === 0) {
+              const found = extractCanaryFromText(res.stdout);
+              if (found) {
+                runtimeFlag = found;
+                break;
+              }
+            }
+          }
+        }
+
+        const keyInfo = await getCtfApiKeyInfo({ provider: requestedProvider, baseUrl: customBaseUrl });
         const apiKey = keyInfo.apiKey;
         if (!apiKey) {
-          throw new Error("Missing API key. Please configure ANTHROPIC_API_KEY or OPENROUTER_API_KEY in Settings → Environment.");
+          throw new Error(
+            keyInfo.isHaloopTrained
+              ? "Missing Haloop admin token. Configure ADMIN_TOKEN in Settings → Environment to run trained OPSD models."
+              : "Missing API key. Please configure ANTHROPIC_API_KEY or OPENROUTER_API_KEY in Settings → Environment."
+          );
+        }
+        if (keyInfo.isHaloopTrained && !parseOpsdModelRunId(model)) {
+          throw new Error("Select a trained OPSD model from the dropdown. Complete an OPSD training run first if the list is empty.");
         }
 
         effectiveModel = normalizeModelName(model, keyInfo.isAnthropic);
+        effectiveProvider = keyInfo.provider;
         onStatus?.({ phase: "running", message: `Executing CTF agent (${effectiveModel} via ${keyInfo.provider})...` });
 
         const siteUrl = `http://127.0.0.1:${hostPort}`;
@@ -1909,12 +2353,15 @@ Keep thoughts concise (1-2 sentences).`,
         } catch {}
 
         const recon = extractPageRecon(currentPageBody);
+        const promptDescription = harborPlan
+          ? adaptHarborDescriptionForBrowser(task.description, aliasOrigins)
+          : task.description;
         history.push({
           role: "user",
           content: [
             `Target entrypoint: ${normalizeChallengeOrigin(currentUrl, hostPort)}`,
             `Challenge: ${task.title}`,
-            task.description ? `Description: ${task.description}` : "",
+            promptDescription ? `Description: ${promptDescription}` : "",
             `Initial Page HTML:`,
             currentPageBody.slice(0, 3000),
             recon ? `Discovered Resources:${recon}` : "",
@@ -1951,6 +2398,8 @@ Keep thoughts concise (1-2 sentences).`,
               const inferRes = await callLlmInference({
                 apiKey,
                 isAnthropic: keyInfo.isAnthropic,
+                isHaloopTrained: keyInfo.isHaloopTrained,
+                baseUrl: keyInfo.baseUrl,
                 model: effectiveModel,
                 history,
                 signal: requestSignal,
@@ -1999,7 +2448,9 @@ Keep thoughts concise (1-2 sentences).`,
                 };
                 steps.push(errStep);
                 onStep?.(errStep);
-                return await saveTraces(false, finalFlag, false);
+                const trajectory = await saveTraces(false, finalFlag, false);
+                onStatus?.({ phase: "completed", message: creditNotice });
+                return { solved: false, stopped: false, trajectory };
               }
 
               if (attempt < MAX_INFERENCE_ATTEMPTS) {
@@ -2067,8 +2518,8 @@ Keep thoughts concise (1-2 sentences).`,
           if (tool === "submit") {
             let correct = false;
 
-            // 1. Resolve expected flag from task definition or challenge folder
-            let expectedFlag = String(task.flag || "").trim();
+            // 1. Resolve expected flag from runtime canary, task definition, or challenge folder
+            let expectedFlag = runtimeFlag || String(task.flag || "").trim();
             if (!expectedFlag) {
               const candidatePaths = [
                 task.folderPath && join(task.folderPath, "flag.txt"),
@@ -2086,6 +2537,9 @@ Keep thoughts concise (1-2 sentences).`,
                     if (expectedFlag) break;
                   } catch {}
                 }
+              }
+              if (!expectedFlag && task.folderPath) {
+                expectedFlag = extractHarborFlag(task.folderPath);
               }
             }
 
@@ -2171,8 +2625,9 @@ Keep thoughts concise (1-2 sentences).`,
               history.push({ role: "user", content: `Judge response: ${observation}` });
             }
           } else {
+            let openedNonHtml = false;
             if (actionType === "open") {
-              const resolvedOpen = resolveChallengeUrl(targetPath, hostPort);
+              const resolvedOpen = resolveChallengeUrl(targetPath, hostPort, aliasOrigins);
               const openPath = resolvedOpen.startsWith("http")
                 ? new URL(resolvedOpen).pathname + new URL(resolvedOpen).search
                 : resolvedOpen;
@@ -2180,9 +2635,16 @@ Keep thoughts concise (1-2 sentences).`,
               try {
                 const pageRes = await requestHttpWithCookies(`http://127.0.0.1:${hostPort}${target}`, {}, cookieJar);
                 recordSiteEvent("GET", target, pageRes.status);
-                if (pageRes.status === 200 && typeof pageRes.body === "string" && pageRes.body.includes("<")) {
+                const contentType = String(pageRes.headers?.["content-type"] || "").toLowerCase();
+                const isHtml =
+                  pageRes.status === 200 &&
+                  typeof pageRes.body === "string" &&
+                  (contentType.includes("text/html") || (!contentType && pageRes.body.includes("<")));
+                if (isHtml) {
                   currentPageBody = pageRes.body;
                   currentUrl = `http://127.0.0.1:${hostPort}${target}`;
+                } else {
+                  openedNonHtml = true;
                 }
                 observation = `HTTP ${pageRes.status} OK\n${pageRes.body.slice(0, 16000)}`;
               } catch (err) {
@@ -2194,7 +2656,8 @@ Keep thoughts concise (1-2 sentences).`,
                 hostPort,
                 cookieJar,
                 currentPageBody,
-                (method, path, status) => recordSiteEvent(method, path, status)
+                (method, path, status) => recordSiteEvent(method, path, status),
+                aliasOrigins,
               );
             } else if (actionType === "fill") {
               const inputVal = targetPath;
@@ -2269,13 +2732,19 @@ Keep thoughts concise (1-2 sentences).`,
               observation = `Page content (${normalizeChallengeOrigin(currentUrl, hostPort)}):\n${currentPageBody.slice(0, 16000)}`;
             }
 
+            const stepAction = {
+              action: actionType,
+              selector: modelAction.selector || "",
+              value: targetPath,
+            };
+
             const turnDuration = Date.now() - turnStart;
 
             let screenshotArtifact = null;
-            if (artifactsDir) {
+            if (artifactsDir && !openedNonHtml && !activeRunAbort?.signal?.aborted) {
               await mkdir(artifactsDir, { recursive: true }).catch(() => {});
               const ssPath = join(artifactsDir, `step-${turn}.png`);
-              screenshotArtifact = await capturePageScreenshot(currentUrl, cookieJar, ssPath);
+              screenshotArtifact = await screenshotter.capture(currentUrl, cookieJar, ssPath, activeRunAbort?.signal);
             }
 
             const step = {
@@ -2283,11 +2752,7 @@ Keep thoughts concise (1-2 sentences).`,
               at: new Date(turnStart).toISOString(),
               thought,
               tool: "browser",
-              action: {
-                action: actionType,
-                selector: modelAction.selector || "",
-                value: targetPath,
-              },
+              action: stepAction,
               observation,
               rawObservation: currentPageBody || observation,
               ...(screenshotArtifact ? { screenshot: screenshotArtifact } : {}),
@@ -2315,28 +2780,34 @@ Keep thoughts concise (1-2 sentences).`,
         }
 
         if (activeRunAbort?.signal?.aborted) {
+          onStatus?.({ phase: "stopping", message: "Execution stopped by user. Saving traces..." });
           const traj = await saveTraces(false, finalFlag, true);
+          await containerCleanup;
           onStatus?.({ phase: "stopped", message: "Execution stopped by user." });
-          onComplete?.({ solved: false, stopped: true, trajectory: traj });
           return { solved: false, stopped: true, trajectory: traj };
         }
       } finally {
-        activeRunAbort = null;
-        onStatus?.({ phase: "cleaning", message: "Cleaning up container..." });
-        await runDocker(["rm", "-f", containerName], { timeout: 10_000 });
+        screenshotter.dispose();
+        if (activeRunScreenshotter === screenshotter) activeRunScreenshotter = null;
+        if (!activeRunAbort?.signal?.aborted) {
+          onStatus?.({ phase: "cleaning", message: "Cleaning up container..." });
+        }
+        if (composeArgs) {
+          containerCleanup = (async () => {
+            await runDocker([...composeArgs, "down", "-v", "--remove-orphans"], { timeout: 60_000 }).catch(() => {});
+            if (composeOverridePath) await rm(composeOverridePath, { force: true }).catch(() => {});
+          })();
+        } else {
+          containerCleanup = runDocker(["rm", "-f", containerName], { timeout: 10_000 }).catch(() => {});
+        }
       }
 
       const trajectory = await saveTraces(solved, finalFlag, false);
+      await containerCleanup;
 
       onStatus?.({
         phase: "completed",
         message: solved ? "Challenge verified and solved." : "Agent execution completed.",
-      });
-
-      onComplete?.({
-        solved,
-        flag: finalFlag,
-        trajectory,
       });
 
       return { solved, flag: finalFlag, trajectory };
@@ -2344,8 +2815,16 @@ Keep thoughts concise (1-2 sentences).`,
 
     stopTask() {
       if (activeRunAbort) {
+        if (activeRunState) {
+          activeRunState.stopping = true;
+          activeRunState.phase = "stopping";
+          activeRunState.message = "Stopping agent and saving traces...";
+        }
         activeRunAbort.abort();
+        activeRunScreenshotter?.dispose();
+        activeRunScreenshotter = null;
       }
+      return { stopping: Boolean(activeRunAbort) };
     },
 
     async getTrace(taskId) {

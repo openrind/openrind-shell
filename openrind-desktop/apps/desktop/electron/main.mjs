@@ -2622,6 +2622,8 @@ async function handleDesktopInvoke(event, command, ...args) {
       return ctfService.listTasks();
     case "ctfGetProviderInfo":
       return ctfService.getProviderInfo();
+    case "ctfListOpsdModels":
+      return ctfService.listOpsdModels();
     case "ctfImportTask":
       return ctfService.importTask(args[0]);
     case "ctfInspectFolder":
@@ -2640,6 +2642,8 @@ async function handleDesktopInvoke(event, command, ...args) {
       });
     case "ctfStopTask":
       return ctfService.stopTask();
+    case "ctfGetRunStatus":
+      return ctfService.getRunStatus();
     case "ctfGetTrace":
       return ctfService.getTrace(args[0]);
     case "ctfUploadTrace":
