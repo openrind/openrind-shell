@@ -68,14 +68,6 @@ contextBridge.exposeInMainWorld("__OPENRIND_DESKTOP_ELECTRON__", {
       ipcRenderer.removeListener("demonstration-status-change", handler);
     };
   },
-  /** Subscribe to native application-menu actions (File > New Session, etc.). */
-  onMenuAction(callback) {
-    const handler = (_event, payload) => callback(payload);
-    ipcRenderer.on("openrind-desktop:menu", handler);
-    return () => {
-      ipcRenderer.removeListener("openrind-desktop:menu", handler);
-    };
-  },
   migration: {
     readSnapshot() {
       return ipcRenderer.invoke("openrind-desktop:migration:read");

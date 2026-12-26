@@ -43,7 +43,6 @@ import {
   workspaceIdForMarker,
   writeInitMarker,
 } from './init-marker.js';
-import { createPool } from './db/pool.js';
 import type { DbPool } from './db/pool.js';
 import {
   diffWorkspaces,
@@ -277,6 +276,7 @@ function printHelp(): void {
   openrind-shell stats [options]             Show API usage statistics
   openrind-shell analyze [options]           Analyze session history
   openrind-shell apply [options]             Apply optimization suggestions
+  openrind-shell traces <command>            Discover, clean, and share agent traces
   openrind-shell memory refresh [options]    Refresh Claude memory
 
 Launch Options:
@@ -815,6 +815,7 @@ async function launchViaSandbox(
   let workspaceStartSnapshot: WorkspaceSnapshot | null = null;
   if (fuseRuntime && dbUrl) {
     try {
+      const { createPool } = await import('./db/pool.js');
       workspacePool = createPool(dbUrl);
       workspaceStartSnapshot = await snapshotWorkspace(workspacePool, workspaceId, { includeContent: true });
       sandboxArgs.push('--env', `OPENRIND_WORKSPACE_HASH=${workspaceStartSnapshot.rootHash}`);
@@ -1037,6 +1038,7 @@ async function cmdWorkspaceManifest(args: string[]): Promise<void> {
     process.exit(1);
   }
 
+  const { createPool } = await import('./db/pool.js');
   const pool = createPool(dbUrl);
   try {
     if (sub === 'snapshot') {
@@ -1170,6 +1172,15 @@ export async function main() {
       env.OPENERAL_PRESIGN_URL = stored.url;
     }
     const child = spawn('node', [optimizeCliPath, ...ownArgs.slice(1)], { stdio: 'inherit', env });
+    child.on('exit', (code) => process.exit(code ?? 0));
+    return;
+  }
+
+  // traces <subcommand> — discover, clean, and share agent session traces
+  if (ownArgs[0] === 'traces') {
+    const { fileURLToPath } = await import('node:url');
+    const tracesCliPath = fileURLToPath(new URL('./traces/cli.js', import.meta.url));
+    const child = spawn('node', [tracesCliPath, ...ownArgs.slice(1)], { stdio: 'inherit', env: process.env, windowsHide: true });
     child.on('exit', (code) => process.exit(code ?? 0));
     return;
   }

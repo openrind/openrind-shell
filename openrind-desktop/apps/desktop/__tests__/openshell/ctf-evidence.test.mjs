@@ -152,6 +152,47 @@ test("buildCtfRunSpans links screenshots by basename when artifact_id is not on 
 });
 
 
+test("buildCtfRunSpans records real LLM call duration, latency, and token usage", () => {
+  const agentEvents = [{
+    kind: "model_call",
+    startedAt: "2026-12-16T06:14:23.523Z",
+    at: "2026-12-16T06:14:31.979Z",
+    durationMs: 8456,
+    turn: 1,
+    model: "opsd/opsd_train_7632b7d473954468bc5692d2f3d276ad",
+    request: { messages: [{ role: "user", content: "Inspect." }] },
+    response: {
+      choices: [{ message: { role: "assistant", content: "ok" } }],
+      usage: { prompt_tokens: 1200, completion_tokens: 80, total_tokens: 1280 },
+    },
+  }];
+
+  const spans = buildCtfRunSpans({
+    project: "opsd-gateway-injection-test",
+    task: { id: "opsd-gateway-injection" },
+    runId: "run-latency",
+    runName: "opsd-gateway-injection-test",
+    sessionId: "opsd-gateway-injection:1",
+    model: "opsd/opsd_train_7632b7d473954468bc5692d2f3d276ad",
+    trajectory: {
+      startedAt: "2026-12-16T06:14:21.520Z",
+      completedAt: "2026-12-16T06:14:32.000Z",
+      steps: [],
+    },
+    agentEvents,
+  });
+
+  const llm = spans.find((s) => s.kind === "LLM");
+  assert.ok(llm);
+  assert.equal(llm.start, Date.parse("2026-12-16T06:14:23.523Z") / 1000);
+  assert.equal(llm.end, Date.parse("2026-12-16T06:14:31.979Z") / 1000);
+  assert.ok(llm.end > llm.start);
+  assert.equal(llm.attributes["w8.latency_ms"], 8456);
+  assert.equal(llm.attributes["llm.token_count.prompt"], 1200);
+  assert.equal(llm.attributes["llm.token_count.completion"], 80);
+  assert.equal(llm.attributes["llm.token_count.total"], 1280);
+});
+
 test("emitCtfRunEvidence outcome.observed only cites inline-recorded artifacts when agent-events exceeds 1 MiB", async () => {
   const received = { events: [] };
   const server = http.createServer(async (req, res) => {

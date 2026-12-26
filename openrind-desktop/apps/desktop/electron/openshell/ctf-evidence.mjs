@@ -311,7 +311,16 @@ export function buildCtfRunSpans({
     const requestTools = Array.isArray(call.request?.tools) && call.request.tools.length > 0
       ? call.request.tools
       : CTF_TOOLS;
-    const callStart = toEpochSeconds(call.at, startSec);
+    const callEnd = toEpochSeconds(call.at, startSec);
+    const callDurationMs = Math.max(0, Number(call.durationMs) || 0);
+    const callStart = call.startedAt
+      ? Math.min(callEnd, toEpochSeconds(call.startedAt, callEnd))
+      : Math.max(startSec, callEnd - callDurationMs / 1000);
+    const usage = call.response?.usage && typeof call.response.usage === "object" ? call.response.usage : {};
+    const promptTokens = Number(usage.prompt_tokens ?? usage.input_tokens);
+    const completionTokens = Number(usage.completion_tokens ?? usage.output_tokens);
+    const totalTokens = Number(usage.total_tokens ?? (Number.isFinite(promptTokens) && Number.isFinite(completionTokens) ? promptTokens + completionTokens : NaN));
+    const latencyMs = Math.max(0, Math.round((callEnd - callStart) * 1000));
     spans.push({
       kind: "LLM",
       name: `openrind-ctf.llm.turn-${call.turn ?? i + 1}`,
@@ -322,7 +331,7 @@ export function buildCtfRunSpans({
       session_id: sessionId,
       service_name: "openrind-ctf",
       start: callStart,
-      end: callStart,
+      end: callEnd,
       ok: call.outcome !== "transport_error" && call.outcome !== "http_or_transport_error",
       attributes: {
         "llm.model_name": call.model || model,
@@ -338,6 +347,10 @@ export function buildCtfRunSpans({
           tools: requestTools,
           ...(call.request?.tool_choice ? { tool_choice: call.request.tool_choice } : {}),
         }),
+        ...(latencyMs > 0 ? { "w8.latency_ms": latencyMs } : {}),
+        ...(Number.isFinite(promptTokens) && promptTokens >= 0 ? { "llm.token_count.prompt": promptTokens } : {}),
+        ...(Number.isFinite(completionTokens) && completionTokens >= 0 ? { "llm.token_count.completion": completionTokens } : {}),
+        ...(Number.isFinite(totalTokens) && totalTokens >= 0 ? { "llm.token_count.total": totalTokens } : {}),
         "inference.session_id": sessionId,
         "w8.episode.id": sessionId,
         "w8.episode.generation_ordinal": i + 1,

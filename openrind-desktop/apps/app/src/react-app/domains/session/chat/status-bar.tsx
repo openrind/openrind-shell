@@ -1,6 +1,7 @@
 /** @jsxImportSource react */
 import { useEffect, useState } from "react";
-import { Monitor, Settings } from "lucide-react";
+import { useNavigate } from "react-router-dom";
+import { Monitor, Settings, UploadCloud } from "lucide-react";
 import { DemonstrationModal } from "../../demonstration/demonstration-modal";
 
 import { t } from "../../../../i18n";
@@ -100,6 +101,7 @@ function deriveStatusCopy(props: StatusBarProps): StatusCopy {
 }
 
 export function StatusBar(props: StatusBarProps) {
+  const navigate = useNavigate();
   const [demonstrationOpen, setDemonstrationOpen] = useState(false);
   const [initializing, setInitializing] = useState(
     () => Date.now() - STATUS_BAR_BOOT_STARTED_AT < STATUS_BAR_INITIALIZING_MS,
@@ -140,6 +142,16 @@ export function StatusBar(props: StatusBarProps) {
         </div>
 
         <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            className="flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs text-dls-secondary transition-colors hover:bg-dls-hover hover:text-dls-text"
+            onClick={() => navigate("/traces")}
+            title="Discover, clean, and share agent sessions with the public trace dataset"
+          >
+            <UploadCloud className="h-3.5 w-3.5" />
+            <span>Share Traces</span>
+          </button>
+
           <button
             type="button"
             className="flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs text-dls-secondary transition-colors hover:bg-red-500/10 hover:text-red-500"

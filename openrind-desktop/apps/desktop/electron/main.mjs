@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { lookup as dnsLookup } from "node:dns/promises";
 import { existsSync } from "node:fs";
+import { spawn } from "node:child_process";
 import https from "node:https";
 import net from "node:net";
 import {
@@ -22,6 +23,7 @@ import {
   app,
   BrowserWindow,
   dialog,
+  globalShortcut,
   ipcMain,
   Menu,
   nativeImage,
@@ -1655,6 +1657,113 @@ function engineDoctor(options = {}) {
 
 function activeWindowFromEvent(event) {
   return BrowserWindow.fromWebContents(event.sender) ?? mainWindow ?? undefined;
+}
+
+// --- Trace sharing (`openrind-shell traces`) --------------------------------
+//
+// The renderer drives the Share Traces view; all heavy lifting runs on the
+// host through the built openrind-shell CLI (openeral-js). Redaction happens
+// on this machine; only reviewed, cleaned files are uploaded, and only to the
+// configured collector.
+
+function resolveOpenrindShellTracesCli() {
+  const fromEnv = process.env.OPENRIND_SHELL_JS_DIST?.trim();
+  const candidates = [
+    fromEnv ? path.join(fromEnv, "traces", "cli.js") : null,
+    fromEnv ? path.join(fromEnv, "dist", "traces", "cli.js") : null,
+    // Packaged layout in process.resourcesPath:
+    process.resourcesPath
+      ? path.join(process.resourcesPath, "openeral-js", "dist", "traces", "cli.js")
+      : null,
+    // Source-checkout layout: <repo>/openrind-desktop/apps/desktop/electron -> <repo>/openeral-js
+    path.join(__dirname, "..", "..", "..", "..", "openeral-js", "dist", "traces", "cli.js"),
+    // Also check relative to process.resourcesPath in unpacked build inside repo
+    process.resourcesPath
+      ? path.join(process.resourcesPath, "..", "..", "..", "..", "..", "openeral-js", "dist", "traces", "cli.js")
+      : null,
+    // Relative to process.execPath
+    path.join(path.dirname(process.execPath), "..", "..", "..", "..", "openeral-js", "dist", "traces", "cli.js"),
+    // Relative to current working directory
+    path.join(process.cwd(), "openeral-js", "dist", "traces", "cli.js"),
+  ].filter(Boolean);
+  for (const candidate of candidates) {
+    try {
+      if (existsSync(candidate)) return candidate;
+    } catch {
+      // keep looking
+    }
+  }
+  return null;
+}
+
+async function runOpenrindShellTraces(args, { timeoutMs = 300_000 } = {}) {
+  const script = resolveOpenrindShellTracesCli();
+  if (!script) {
+    throw new Error(
+      "The openrind-shell traces CLI was not found. Build it with `pnpm build` in openeral-js or set OPENRIND_SHELL_JS_DIST.",
+    );
+  }
+
+  // Collector configuration follows the same precedence as the rest of the
+  // desktop: explicit env wins; otherwise derive the private collector from
+  // the stored Haloop gateway credential. The CLI errors clearly when nothing
+  // resolves, and scan/prep never need it.
+  /** @type {Record<string, string | undefined>} */
+  const env = { ...process.env, ELECTRON_RUN_AS_NODE: "1" };
+  const storedGateway =
+    (await openrindCredentials.getCredential("haloopGatewayUrl").catch(() => null)) ||
+    process.env.HALOOP_GATEWAY_URL?.trim();
+  if (storedGateway && !env.HALOOP_COLLECTOR_URL && !env.OPENRIND_TRACES_COLLECTOR_URL) {
+    env.HALOOP_GATEWAY_URL = storedGateway;
+  }
+  const storedProducerToken =
+    (await openrindCredentials.getCredential("w8CaptureProducerToken").catch(() => null)) || "";
+  if (storedProducerToken && !env.OPENRIND_TRACES_TOKEN) {
+    env.OPENRIND_TRACES_TOKEN = storedProducerToken;
+  }
+
+  return await new Promise((resolvePromise, rejectPromise) => {
+    // windowsHide keeps the console-subsystem child from flashing a window on
+    // Windows; ELECTRON_RUN_AS_NODE (above) makes the Electron binary run the
+    // script as plain Node.
+    const child = spawn(process.execPath, [script, ...args], {
+      env,
+      windowsHide: true,
+    });
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => {
+      child.kill();
+      rejectPromise(new Error(`traces ${args[0] ?? ""} timed out`));
+    }, timeoutMs);
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
+    });
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      rejectPromise(err);
+    });
+    child.on("exit", (code) => {
+      clearTimeout(timer);
+      if (code === 0) {
+        resolvePromise(stdout);
+      } else {
+        const detail = stderr.trim().replace(/\x1b\[[0-9;]*m/g, "").slice(0, 500);
+        rejectPromise(new Error(`traces ${args[0] ?? ""} failed (exit ${code}): ${detail}`));
+      }
+    });
+  });
+}
+
+function parseTracesJson(stdout, command) {
+  try {
+    return JSON.parse(stdout);
+  } catch {
+    throw new Error(`traces ${command} returned unreadable output`);
+  }
 }
 
 async function handleDesktopInvoke(event, command, ...args) {
@@ -3674,6 +3783,95 @@ async function handleDesktopInvoke(event, command, ...args) {
         throw new Error(`Collector fetch failed for ${endpointPath}: ${detail}`);
       }
     }
+    case "tracesScan": {
+      const opts = args[0] || {};
+      const cliArgs = ["scan", "--json"];
+      if (opts.since) cliArgs.push("--since", String(opts.since));
+      for (const root of Array.isArray(opts.roots) ? opts.roots : []) {
+        cliArgs.push("--root", String(root));
+      }
+      const stdout = await runOpenrindShellTraces(cliArgs, { timeoutMs: 120_000 });
+      return parseTracesJson(stdout, "scan");
+    }
+    case "tracesPrep": {
+      const opts = args[0] || {};
+      if (!opts.path) throw new Error("tracesPrep requires a session path");
+      const stdout = await runOpenrindShellTraces(["prep", String(opts.path), "--json"]);
+      return parseTracesJson(stdout, "prep");
+    }
+    case "tracesInspect": {
+      const opts = args[0] || {};
+      if (!opts.path) throw new Error("tracesInspect requires a session path");
+      const stdout = await runOpenrindShellTraces([
+        "inspect",
+        String(opts.path),
+        "--json",
+      ]);
+      return parseTracesJson(stdout, "inspect");
+    }
+    case "tracesReadCleaned": {
+      // Reads a cleaned/review file produced by `traces prep`. Confined to the
+      // traces work dir so the renderer cannot use this channel to read
+      // arbitrary host files.
+      const opts = args[0] || {};
+      if (!opts.file) throw new Error("tracesReadCleaned requires a file path");
+      const workDir = (
+        process.env.OPENRIND_TRACES_DIR?.trim() ||
+        path.join(os.homedir(), ".openrind", "traces")
+      );
+      const resolved = path.resolve(String(opts.file));
+      const normalizedWorkDir = path.resolve(workDir) + path.sep;
+      if (!resolved.startsWith(normalizedWorkDir)) {
+        throw new Error("tracesReadCleaned only reads files inside the traces work directory");
+      }
+      const content = await readFile(resolved, "utf8");
+      return { file: resolved, content };
+    }
+    case "tracesRedact": {
+      const opts = args[0] || {};
+      if (!opts.file || opts.text === undefined || opts.text === null || opts.text === "") {
+        throw new Error("tracesRedact requires a cleaned file and the exact text to redact");
+      }
+      const stdout = await runOpenrindShellTraces([
+        "redact",
+        String(opts.file),
+        String(opts.text),
+        "--as",
+        String(opts.kind || "PRIVATE"),
+        "--json",
+      ]);
+      return parseTracesJson(stdout, "redact");
+    }
+    case "tracesUpload": {
+      const opts = args[0] || {};
+      if (!opts.file) throw new Error("tracesUpload requires a cleaned file");
+      const cliArgs = [
+        "upload",
+        String(opts.file),
+        "--title",
+        String(opts.title || "untitled trace"),
+        "--outcome",
+        String(opts.outcome || "unsure"),
+        "--yes",
+        "--json",
+      ];
+      if (opts.notes) cliArgs.push("--notes", String(opts.notes));
+      if (opts.publish === true) cliArgs.push("--publish");
+      if (opts.anonymous === true) cliArgs.push("--anonymous");
+      const stdout = await runOpenrindShellTraces(cliArgs, { timeoutMs: 180_000 });
+      return parseTracesJson(stdout, "upload");
+    }
+    case "tracesDelete": {
+      const opts = args[0] || {};
+      if (!opts.id) throw new Error("tracesDelete requires a trace id");
+      const stdout = await runOpenrindShellTraces([
+        "delete",
+        String(opts.id),
+        "--yes",
+        "--json",
+      ]);
+      return parseTracesJson(stdout, "delete");
+    }
     case "demonstrationStart": {
       const opts = args[0] || {};
       if (!demonstrationRecorder) {
@@ -3899,110 +4097,38 @@ async function handleDesktopInvoke(event, command, ...args) {
   }
 }
 
-// Route an application-menu action to the renderer. The renderer's AppRoot
-// listens on the "openrind-desktop:menu" channel and maps actions to react-router
-// navigation (see app-root.tsx). Guard against a torn-down window.
-function sendMenuActionToRenderer(action) {
-  const win = mainWindow ?? BrowserWindow.getAllWindows()[0] ?? null;
-  if (!win || win.isDestroyed()) return;
-  win.webContents.send("openrind-desktop:menu", { action });
-}
-
-// Build and install the application menu.
+// Install the application menu.
 //
-// Without this the app fell back to Electron's built-in default menu, whose
-// File submenu on Windows/Linux contains only "Quit" (shown as "Exit") — the
-// reported bug. We replace it with a real menu: app-specific navigation under
-// File, plus the standard Edit/View/Window/Help roles the renderer previously
-// lacked (copy/paste, reload, zoom, devtools, etc.).
+// Windows and Linux run with no application menu: the File/Edit/View/Window/
+// Help bar added chrome the app no longer uses, and Chromium keeps copy/paste
+// shortcuts working in text fields without a menu. macOS keeps a minimal
+// app+edit menu because clipboard shortcuts and standard window behavior are
+// menu-driven there.
+//
+// DevTools stays reachable without the View menu through a manual F12
+// accelerator, registered only when devtools are enabled.
+let devToolsAcceleratorRegistered = false;
+
 function buildApplicationMenu() {
   const isMac = process.platform === "darwin";
 
-  /** @type {import("electron").MenuItemConstructorOptions[]} */
-  const template = [];
-
   if (isMac) {
-    template.push({ role: "appMenu" });
+    Menu.setApplicationMenu(
+      Menu.buildFromTemplate([{ role: "appMenu" }, { role: "editMenu" }]),
+    );
+  } else {
+    Menu.setApplicationMenu(null);
   }
-
-  template.push({
-    label: "File",
-    submenu: [
-      {
-        label: "New Session",
-        accelerator: "CmdOrCtrl+N",
-        click: () => sendMenuActionToRenderer("new-session"),
-      },
-      {
-        label: "New Workspace…",
-        accelerator: "CmdOrCtrl+Shift+N",
-        click: () => sendMenuActionToRenderer("new-workspace"),
-      },
-      { type: "separator" },
-      {
-        label: "Settings…",
-        accelerator: "CmdOrCtrl+,",
-        click: () => sendMenuActionToRenderer("open-settings"),
-      },
-      {
-        label: "Sandboxes",
-        click: () => sendMenuActionToRenderer("open-sandboxes"),
-      },
-      { type: "separator" },
-      isMac ? { role: "close" } : { role: "quit", label: "Exit" },
-    ],
-  });
-
-  template.push({ role: "editMenu" });
 
   const isDev = !app.isPackaged || process.env.OPENRIND_DESKTOP_DEVTOOLS === "1";
-
-  /** @type {import("electron").MenuItemConstructorOptions[]} */
-  const viewSubmenu = [
-    { role: "reload" },
-    { role: "forceReload" },
-  ];
-  if (isDev) {
-    viewSubmenu.push({ role: "toggleDevTools" });
+  if (isDev && !devToolsAcceleratorRegistered) {
+    devToolsAcceleratorRegistered = true;
+    globalShortcut.register("F12", () => {
+      const win = mainWindow ?? BrowserWindow.getAllWindows()[0] ?? null;
+      if (!win || win.isDestroyed()) return;
+      win.webContents.toggleDevTools();
+    });
   }
-  viewSubmenu.push(
-    { type: "separator" },
-    { role: "resetZoom" },
-    { role: "zoomIn" },
-    { role: "zoomOut" },
-    { type: "separator" },
-    { role: "togglefullscreen" },
-  );
-
-  template.push({
-    label: "View",
-    submenu: viewSubmenu,
-  });
-
-  template.push({ role: "windowMenu" });
-
-  template.push({
-    role: "help",
-    submenu: [
-      {
-        label: "Openrind Desktop Documentation",
-        click: () => {
-          void openExternalSafe("https://github.com/openrind/openrind-shell");
-        },
-      },
-      ...(isMac
-        ? []
-        : [
-            { type: /** @type {const} */ ("separator") },
-            {
-              label: "About Openrind Desktop",
-              click: () => sendMenuActionToRenderer("about"),
-            },
-          ]),
-    ],
-  });
-
-  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
 async function createMainWindow() {
