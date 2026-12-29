@@ -5,8 +5,7 @@ on:
     branches:
       - nemo
       - browser-pods
-      - audit
-      - new/audit
+      - feat/opsd-inte
     paths:
       - 'Cargo.lock'
       - 'Cargo.toml'

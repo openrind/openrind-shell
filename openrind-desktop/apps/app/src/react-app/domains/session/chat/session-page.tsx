@@ -1,6 +1,6 @@
 /** @jsxImportSource react */
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { Check, Loader2, Minimize2, Redo2, Undo2, Zap } from "lucide-react";
+import { Check, Minimize2, Zap } from "lucide-react";
 
 import { t } from "../../../../i18n";
 import { buildOpenrindDesktopWorkspaceBaseUrl, type OpenrindDesktopServerClient, type OpenrindDesktopServerStatus } from "../../../../app/lib/openrind-desktop-server";
@@ -44,14 +44,6 @@ type StatusBarOverrides = Pick<
   | "showSettingsButton"
   | "settingsOpen"
 >;
-
-export type SessionPageHistoryControls = {
-  canUndo: boolean;
-  canRedo: boolean;
-  busyAction: "undo" | "redo" | null;
-  onUndo: () => void | Promise<void>;
-  onRedo: () => void | Promise<void>;
-};
 
 export type SessionPageSidebarProps = {
   workspaceSessionGroups: WorkspaceSessionGroup[];
@@ -131,7 +123,6 @@ export type SessionPageProps = {
   onOpenSettings: () => void;
   sidebar: SessionPageSidebarProps;
   surface?: SessionPageSurfaceProps | null;
-  history?: SessionPageHistoryControls | null;
   todos: TodoItem[];
   sessionLoadingById: (sessionId: string | null) => boolean;
   shareWorkspaceModal?: ShareWorkspaceModalProps | null;
@@ -394,40 +385,6 @@ export function SessionPage(props: SessionPageProps) {
 
             <div className="flex items-center gap-1.5 text-gray-10">
               {props.headerActions ?? null}
-              {props.history ? (
-                <>
-                  <button
-                    type="button"
-                    className="flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-[13px] font-medium text-gray-10 transition-colors hover:bg-gray-2/70 hover:text-dls-text disabled:cursor-not-allowed disabled:opacity-60"
-                    onClick={() => void props.history?.onUndo()}
-                    disabled={!props.history.canUndo || props.history.busyAction !== null}
-                    title={t("session.undo_title")}
-                    aria-label={t("session.undo_label")}
-                  >
-                    {props.history.busyAction === "undo" ? (
-                      <Loader2 size={16} className="animate-spin" />
-                    ) : (
-                      <Undo2 size={16} />
-                    )}
-                    <span className="hidden lg:inline">{t("session.revert_label")}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-[13px] font-medium text-gray-10 transition-colors hover:bg-gray-2/70 hover:text-dls-text disabled:cursor-not-allowed disabled:opacity-60"
-                    onClick={() => void props.history?.onRedo()}
-                    disabled={!props.history.canRedo || props.history.busyAction !== null}
-                    title={t("session.redo_title")}
-                    aria-label={t("session.redo_aria_label")}
-                  >
-                    {props.history.busyAction === "redo" ? (
-                      <Loader2 size={16} className="animate-spin" />
-                    ) : (
-                      <Redo2 size={16} />
-                    )}
-                    <span className="hidden lg:inline">{t("session.redo_label")}</span>
-                  </button>
-                </>
-              ) : null}
             </div>
           </header>
           )}

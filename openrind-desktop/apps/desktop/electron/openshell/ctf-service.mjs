@@ -2083,7 +2083,9 @@ export function createCtfService() {
           const combinedEvents = [
             ...modelCallsJournal.map(mc => ({
               kind: "model_call",
+              startedAt: mc.startedAt,
               at: mc.at,
+              durationMs: mc.durationMs,
               turn: mc.turn,
               attempt: mc.attempt,
               model: mc.model,
@@ -2395,6 +2397,7 @@ Keep thoughts concise (1-2 sentences).`,
                 ? AbortSignal.any([activeRunAbort.signal, AbortSignal.timeout(90_000)])
                 : AbortSignal.timeout(90_000);
 
+              const callStartMs = Date.now();
               const inferRes = await callLlmInference({
                 apiKey,
                 isAnthropic: keyInfo.isAnthropic,
@@ -2411,7 +2414,9 @@ Keep thoughts concise (1-2 sentences).`,
                 modelCallsJournal.push({
                   turn,
                   attempt,
+                  startedAt: new Date(callStartMs).toISOString(),
                   at: new Date().toISOString(),
+                  durationMs: Date.now() - callStartMs,
                   model: effectiveModel,
                   actionEncoding: inferRes.usedNativeTools ? "native_tool_calls" : "json_action",
                   request: structuredClone(inferRes.rawRequest || { messages: history }),

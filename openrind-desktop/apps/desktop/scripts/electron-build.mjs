@@ -47,6 +47,11 @@ if (existsSync(fuseRuntimeDir) && !existsSync(fuseRuntimeTar)) {
   run("tar", ["-czf", fuseRuntimeTar, "-C", openshellDir, "fuse-runtime"], desktopRoot);
 }
 
+const openeralJsDir = resolve(repoRoot, "openeral-js");
+if (existsSync(openeralJsDir)) {
+  run(pnpmCmd, [...pnpmArgs, "--dir", "openeral-js", "build"], repoRoot);
+}
+
 // Ensure CTF and Harbor generation scripts are bundled directly in electron/openshell
 copyFileSync(
   resolve(repoRoot, "packages/ctf-runtime/bin/generate-harbor-task.mjs"),

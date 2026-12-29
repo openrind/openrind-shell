@@ -20,6 +20,8 @@ extraResources:
   # serves them via the openshellListPolicies IPC handler.
   - from: ../orchestrator/policies
     to: openshell-policies
+  - from: ../../../openeral-js/dist
+    to: openeral-js/dist
 asar: true
 npmRebuild: false
 compression: "maximum"

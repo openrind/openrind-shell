@@ -58,6 +58,7 @@ import { t } from "../../i18n";
 import { useLocal } from "../kernel/local-provider";
 import { usePlatform } from "../kernel/platform";
 import { SessionPage } from "../domains/session/chat/session-page";
+import { TracesRoute } from "../domains/traces/traces-route";
 import { isDesktopProviderBlocked } from "../../app/cloud/desktop-app-restrictions";
 import { useCheckDesktopRestriction } from "../domains/cloud/desktop-config-provider";
 import { useRestrictionNotice } from "../domains/cloud/restriction-notice-provider";
@@ -1997,7 +1998,9 @@ export function SessionRoute() {
       selectedSessionId={selectedSessionId}
       selectedWorkspaceId={selectedWorkspaceId}
       sessionSurfaceOverride={
-        activeDemonstration ? (
+        location.pathname === "/traces" ? (
+          <TracesRoute />
+        ) : activeDemonstration ? (
           <DemonstrationSurface />
         ) : selectedSandbox ? (
           // Keyed on the sandbox name so switching sidebar entries swaps
@@ -2158,13 +2161,6 @@ export function SessionRoute() {
         onOpenCreateWorkspace: handleOpenCreateWorkspace,
       }}
       surface={surfaceProps}
-      history={{
-        canUndo: false,
-        canRedo: false,
-        busyAction: null,
-        onUndo: () => {},
-        onRedo: () => {},
-      }}
       todos={[] satisfies TodoItem[]}
       sessionLoadingById={(sessionId) => effectiveLoading && Boolean(sessionId && sessionId === selectedSessionId)}
       shareWorkspaceModal={

@@ -1,6 +1,6 @@
 /** @jsxImportSource react */
 import { useEffect, useRef, useState } from "react";
-import { Check, Circle, Monitor, Pause, Play, Square, Video } from "lucide-react";
+import { Check, Pause, Play, Square } from "lucide-react";
 import { Button } from "../../../design-system/button";
 
 export type DemonstrationStatusPayload = {
@@ -116,7 +116,7 @@ export function DemonstrationSurface() {
   return (
     <div className="flex h-full w-full flex-col items-center justify-center p-6 text-dls-text select-none">
       {status?.recording ? (
-        <div className="w-full max-w-sm rounded-xl border border-dls-border/60 bg-dls-surface p-6 shadow-lg text-center space-y-5">
+        <div className="w-full max-w-md space-y-6 rounded-[28px] border border-dls-border bg-dls-surface p-6 text-center">
           {/* Status Tag */}
           <div className="flex flex-col items-center gap-2">
             <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium tracking-wide uppercase bg-red-500/10 text-red-400 border border-red-500/20">
@@ -171,28 +171,28 @@ export function DemonstrationSurface() {
             <Button
               type="button"
               onClick={handleFinish}
-              className="bg-red-600 hover:bg-red-700 text-white flex items-center gap-1.5 text-xs font-medium h-8 px-3.5"
+              className="flex h-8 items-center gap-1.5 px-3.5 text-xs font-medium"
             >
-              <Square className="h-3 w-3 fill-current" /> Finish & Save
+              <Square className="h-3 w-3" /> Finish & save
             </Button>
           </div>
         </div>
       ) : status?.result ? (
-        <div className="w-full max-w-sm rounded-xl border border-dls-border/60 bg-dls-surface p-6 shadow-lg text-center space-y-5 animate-in fade-in duration-150">
+        <div className="w-full max-w-md space-y-6 rounded-[28px] border border-dls-border bg-dls-surface p-6 text-center animate-in fade-in duration-150">
           {/* Subtle Success Check */}
           <div className="mx-auto flex h-9 w-9 items-center justify-center rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
             <Check className="h-4 w-4 stroke-[2.5]" />
           </div>
 
           <div className="space-y-1">
-            <h3 className="text-sm font-semibold text-dls-text">Demonstration Saved</h3>
+            <h3 className="text-base font-semibold text-dls-text">Recording saved</h3>
             <p className="text-[11px] font-mono text-dls-secondary">
               {status.result.projectId}
             </p>
           </div>
 
           {/* Minimal Key-Value Details */}
-          <div className="rounded-lg bg-dls-background/40 p-3 space-y-2 text-xs border border-dls-border/40 text-left">
+          <div className="space-y-3 border-y border-dls-border py-4 text-left text-xs">
             <div className="flex justify-between items-center text-dls-secondary">
               <span>Task</span>
               <span className="font-medium text-dls-text truncate max-w-[170px]">{status.result.taskTitle}</span>
@@ -206,15 +206,17 @@ export function DemonstrationSurface() {
               <span className="font-medium text-dls-text">Mouse & Screen Trajectory</span>
             </div>
             <div className="flex justify-between items-center text-dls-secondary">
-              <span>Sync</span>
-              <span className="font-medium text-emerald-400">Committed to Haloop</span>
+              <span>Storage</span>
+              <span className={`font-medium ${status.result.transmitted ? "text-emerald-400" : "text-dls-text"}`}>
+                {status.result.transmitted ? "Uploaded to Haloop" : "Saved locally"}
+              </span>
             </div>
           </div>
 
           {/* End-of-session outcome attestation. Optional: Skip (or closing
               the card) emits nothing and the session keeps its default. */}
           {attestation === "pending" ? (
-            <div className="rounded-lg border border-dls-border/40 bg-dls-background/40 p-3 space-y-2.5">
+            <div className="space-y-3 border-t border-dls-border pt-4">
               <p className="text-xs font-medium text-dls-text">
                 Did you complete what you intended?
               </p>

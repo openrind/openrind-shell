@@ -981,7 +981,7 @@ export function createRuntimeManager({ app, desktopRoot, listLocalWorkspacePaths
     openrindDesktopServerState.mdnsUrl = connectUrls.mdnsUrl;
     openrindDesktopServerState.lanUrl = connectUrls.lanUrl;
 
-    await waitForHttpOk(`${baseUrl}/health`, 10_000);
+    await waitForHttpOk(`${baseUrl}/health`, 30_000);
     // Owner tokens live in the Openrind Desktop server token store, which can be reset
     // independently from the desktop runtime token cache. Always mint a fresh
     // owner token for the newly-started server instead of trusting the cached

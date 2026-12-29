@@ -92,45 +92,8 @@ function DenSigninGate({ children }: DenSigninGateProps) {
   return <>{children}</>;
 }
 
-// Maps native application-menu actions (emitted by the Electron main process
-// on the "openrind-desktop:menu" channel) to in-app navigation. No-op on web / Tauri,
-// where window.__OPENRIND_DESKTOP_ELECTRON__ is absent.
-function useNativeMenuActions() {
-  const navigate = useNavigate();
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const onMenuAction = window.__OPENRIND_DESKTOP_ELECTRON__?.onMenuAction;
-    if (!onMenuAction) return;
-    return onMenuAction(({ action }) => {
-      switch (action) {
-        case "new-session":
-          navigate("/session");
-          break;
-        case "new-workspace":
-          navigate("/settings/general");
-          break;
-        case "open-settings":
-          navigate("/settings");
-          break;
-        case "open-sandboxes":
-          // The /sandboxes route was removed in favor of a modal, but this action
-          // is fired by the native menu. It used to navigate to /sandboxes.
-          // By passing openCreateSandboxModal, the session route will open the manager.
-          navigate("/session", { state: { openCreateSandboxModal: true } });
-          break;
-        case "about":
-          navigate("/settings/general");
-          break;
-        default:
-          break;
-      }
-    });
-  }, [navigate]);
-}
-
 export function AppRoot() {
   useDesktopFontZoomBehavior();
-  useNativeMenuActions();
 
   return (
     <>
@@ -163,6 +126,14 @@ export function AppRoot() {
             />
             <Route
               path="/session/:sessionId"
+              element={
+                <DevProfiler id="SessionRoute">
+                  <SessionRoute />
+                </DevProfiler>
+              }
+            />
+            <Route
+              path="/traces"
               element={
                 <DevProfiler id="SessionRoute">
                   <SessionRoute />
