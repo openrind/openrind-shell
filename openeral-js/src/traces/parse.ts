@@ -5,6 +5,7 @@
  * Handles the common shapes without depending on any agent's internals:
  *  - Claude Code: { type, message: { content } }
  *  - Codex: { type: "response_item", payload: { role, content } }
+ *  - Kimi Code: context messages plus step, content, and tool wire events
  *  - Kimi Code / others: { role, text|content } style records
  * Anything unrecognized is kept as a raw record so review can still see it.
  */
@@ -13,8 +14,6 @@ export interface ParsedSessionLine {
   role: string;
   text: string;
 }
-
-const MAX_LINE_TEXT = 4_000;
 
 function textFromContent(content: unknown): string {
   if (typeof content === 'string') return content;
@@ -47,10 +46,10 @@ function extractRecordText(record: any): string {
   ];
   for (const candidate of candidates) {
     const text = textFromContent(candidate);
-    if (text) return text.slice(0, MAX_LINE_TEXT);
+    if (text) return text;
   }
   try {
-    return JSON.stringify(record)?.slice(0, MAX_LINE_TEXT) ?? '';
+    return JSON.stringify(record) ?? '';
   } catch {
     return '';
   }
@@ -80,30 +79,35 @@ export interface ParseOptions {
   maxLines?: number;
 }
 
+import { projectKimiWire } from './kimi.js';
+
 export function parseSessionText(text: string, options: ParseOptions = {}): ParsedSessionLine[] {
-  const lines: ParsedSessionLine[] = [];
   const sourceLines = text.split(/\r?\n/);
   const limit = options.maxLines ?? sourceLines.length;
+  const records: any[] = [];
 
   for (let i = 0; i < sourceLines.length && i < limit; i++) {
     const raw = sourceLines[i].trim();
     if (!raw) continue;
-    let record: any = null;
     try {
-      record = JSON.parse(raw);
+      const record = JSON.parse(raw);
+      records.push(record && typeof record === 'object' ? record : { type: 'raw', value: record });
     } catch {
-      record = null;
+      records.push({ type: 'raw', text: raw });
     }
-    if (!record || typeof record !== 'object') {
-      lines.push({ role: 'unknown', text: raw.slice(0, MAX_LINE_TEXT) });
+  }
+
+  const kimi = projectKimiWire(records);
+  if (kimi.recognized) return kimi.transcript;
+
+  const lines: ParsedSessionLine[] = [];
+  for (const record of records) {
+    if (record.type === 'raw') {
+      lines.push({ role: 'unknown', text: String(record.text ?? record.value ?? '') });
       continue;
     }
-    // Wire-protocol bookkeeping records (Kimi Code and similar agents emit
-    // `<domain>.<event>` types like usage.record or context.append_loop_event)
-    // are not conversation content — skip them so system prompts, tool
-    // schemas, and usage metadata never enter the trace. Records carrying a
-    // message payload (context.append_message, agent.message.appended, plain
-    // user/assistant records) are exempt.
+    // Generic dotted bookkeeping records are not conversation content. Records
+    // carrying a message payload are exempt.
     if (
       typeof record.type === 'string' &&
       !record.message &&

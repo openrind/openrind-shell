@@ -1,4 +1,5 @@
 /** @jsxImportSource react */
+import { Button } from "../design-system/button";
 import { useBootState, useBootOverlayVisible } from "./boot-state";
 import { OwDotTicker } from "./dot-ticker";
 
@@ -30,7 +31,16 @@ export function LoadingOverlay() {
           {message || "Preparing workspace"}
         </div>
         {error ? (
-          <div className="text-[12px] leading-5 text-red-11">{error}</div>
+          <>
+            <div className="text-[12px] leading-5 text-red-11">{error}</div>
+            <Button
+              variant="outline"
+              className="px-3 py-1.5 text-xs"
+              onClick={() => window.location.reload()}
+            >
+              Try again
+            </Button>
+          </>
         ) : null}
       </div>
     </div>

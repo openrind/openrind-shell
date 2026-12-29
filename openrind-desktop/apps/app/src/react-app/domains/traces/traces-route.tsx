@@ -1,17 +1,16 @@
 /** @jsxImportSource react */
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   Check,
   ChevronLeft,
   ChevronRight,
   CircleAlert,
-  Copy,
-  Eye,
   EyeOff,
   FolderClosed,
   Loader2,
   ScanSearch,
+  Search,
   ShieldCheck,
   UploadCloud,
   X,
@@ -53,6 +52,7 @@ interface ScanResult {
 interface PrepReplacement {
   kind: string;
   placeholder: string;
+  original: string;
   count: number;
 }
 
@@ -60,6 +60,7 @@ interface PrepResult {
   id: string;
   source: { agent: string; path: string; folder: string };
   cleanedPath: string;
+  detailedPath: string;
   reviewPath: string;
   lineCount: number;
   counts: Record<string, number>;
@@ -68,12 +69,32 @@ interface PrepResult {
   blocked: Array<{ line: number; preview: string }>;
 }
 
+interface TraceUploadProgress {
+  phase: "shared" | "preparing" | "spans" | "complete";
+  uploadedSpans: number;
+  totalSpans: number;
+  uploadedBytes: number;
+  totalBytes: number;
+  attempt?: number;
+}
+
 interface PublishEntry {
   id: string;
+  uploadId?: string;
   title: string;
   agent: string;
   folder: string;
-  outcome: string;
+  status?: "queued" | "uploading" | "done" | "error";
+  progress?: TraceUploadProgress;
+  startedAt?: number;
+  endedAt?: number;
+  project?: string;
+  spanCount?: number;
+  sessionCapture?: "complete";
+  replayEvidence?: "verified-reconstruction" | "insufficient-evidence" | "not-available";
+  replayEligible?: boolean;
+  replayReasons?: string[];
+  projectError?: string;
   url?: string;
   error?: string;
   published: boolean;
@@ -108,7 +129,7 @@ type Step =
   | "publishing"
   | "done";
 
-type CleanStatus = "queued" | "cleaning" | "done" | "error" | "skipped";
+type CleanStatus = "queued" | "cleaning" | "done" | "error";
 
 interface CleanEntry {
   status: CleanStatus;
@@ -118,10 +139,18 @@ interface CleanEntry {
 
 const EXCLUDED_FOLDERS_KEY = "openrind.traces.excluded-folders";
 const INSPECTOR_WIDTH_KEY = "openrind.traces.inspector-width";
-const PERSONAL_FOLDER_PATTERN = /personal|private|\.ssh|id_rsa|secret/i;
 const PLACEHOLDER_PATTERN = /(\[[A-Z][A-Z_]*_\d+\])/g;
-const INSPECTOR_MIN_WIDTH = 300;
-const INSPECTOR_MAX_WIDTH = 760;
+const PLACEHOLDER_PART_PATTERN = /^\[[A-Z][A-Z_]*_\d+\]$/;
+const INSPECTOR_MIN_WIDTH = 340;
+const INSPECTOR_MAX_WIDTH = 860;
+const AGENT_LABELS: Record<string, string> = {
+  "claude-code": "Claude Code",
+  codex: "Codex",
+  "kimi-code": "Kimi Code",
+  opencode: "OpenCode",
+  "gemini-cli": "Gemini CLI",
+  unknown: "Other sessions",
+};
 
 function readExcludedFolders(): string[] {
   try {
@@ -163,10 +192,60 @@ async function invokeTraces(command: string, args: Record<string, unknown> = {})
   return b.invokeDesktop(command, args);
 }
 
+function errorMessage(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, "");
+}
+
 function formatBytes(bytes: number): string {
   if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
   if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
   return `${bytes} B`;
+}
+
+function formatDuration(milliseconds: number): string {
+  const seconds = Math.max(0, Math.round(milliseconds / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m ${seconds % 60}s`;
+  return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+}
+
+function publishStatusText(entry: PublishEntry | undefined, now: number): string {
+  if (!entry) return "Waiting…";
+  if (entry.error) return entry.error;
+  if (entry.status === "queued") return "Waiting…";
+  if (entry.status === "done") return entry.url || "Upload complete";
+  const elapsed = formatDuration(now - (entry.startedAt ?? now));
+  const progress = entry.progress;
+  if (!progress || progress.phase === "shared") return `Saving cleaned trace · ${elapsed} elapsed`;
+  if (progress.phase === "preparing") return `Preparing HALO spans · ${elapsed} elapsed`;
+  if (progress.phase === "complete") return "Finishing…";
+  const left = Math.max(0, progress.totalSpans - progress.uploadedSpans);
+  const elapsedMs = now - (entry.startedAt ?? now);
+  const estimate = progress.uploadedBytes > 0 && progress.uploadedBytes < progress.totalBytes
+    ? ` · ~${formatDuration(elapsedMs * (progress.totalBytes - progress.uploadedBytes) / progress.uploadedBytes)} remaining`
+    : "";
+  const retry = progress.attempt ? ` · retry ${progress.attempt}` : "";
+  return `${progress.uploadedSpans}/${progress.totalSpans} spans · ${left} left · ${elapsed} elapsed${estimate}${retry}`;
+}
+
+function normalizeProjectName(value: string): string {
+  const slug = value
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^[^a-z0-9]+/, "")
+    .replace(/[-_]+$/, "")
+    .slice(0, 64)
+    .replace(/[-_]+$/, "");
+  return slug || "shared-traces";
+}
+
+function projectSuggestion(folder: string): string {
+  const parts = folder.replace(/\\/g, "/").replace(/\/+$/, "").split("/").filter(Boolean);
+  return normalizeProjectName(parts[parts.length - 1] ?? "shared-traces");
 }
 
 function sessionDate(mtimeMs: number): string {
@@ -204,19 +283,24 @@ export function TracesRoute() {
   const [scan, setScan] = useState<ScanResult | null>(null);
   const [scanError, setScanError] = useState<string | null>(null);
   const [selected, setSelected] = useState<Record<string, boolean>>({});
+  const [query, setQuery] = useState("");
   const [excludedFolders, setExcludedFolders] = useState<string[]>(readExcludedFolders);
   const [collapsedAgents, setCollapsedAgents] = useState<Record<string, boolean>>({});
   const [collapsedFolders, setCollapsedFolders] = useState<Record<string, boolean>>({});
   const [previewId, setPreviewId] = useState<string | null>(null);
   const [inspectorWidth, setInspectorWidth] = useState<number>(readInspectorWidth);
   const [cleaning, setCleaning] = useState<Record<string, CleanEntry>>({});
+  const cleaningRunRef = useRef(0);
   const [reviewIndex, setReviewIndex] = useState(0);
-  const [manualRedactions, setManualRedactions] = useState<Record<string, PrepReplacement[]>>({});
+  const [approved, setApproved] = useState<Record<string, boolean>>({});
+  const [reviewError, setReviewError] = useState<string | null>(null);
   const [dismissedUnsure, setDismissedUnsure] = useState<Record<string, string[]>>({});
-  const [meta, setMeta] = useState<Record<string, { title: string; notes: string; outcome: string }>>({});
+  const [meta, setMeta] = useState<Record<string, string>>({});
+  const [projectName, setProjectName] = useState("");
   const [anonymous, setAnonymous] = useState(false);
   const [consent, setConsent] = useState(false);
   const [publishEntries, setPublishEntries] = useState<PublishEntry[]>([]);
+  const [publishNow, setPublishNow] = useState(Date.now());
   const [busy, setBusy] = useState(false);
   const [inspect, setInspect] = useState<{
     id: string;
@@ -231,24 +315,43 @@ export function TracesRoute() {
     [scan],
   );
 
-  const visibleSessions = useMemo(
+  useEffect(() => {
+    const unsubscribe = bridge()?.traces?.onUploadProgress?.((event: TraceUploadProgress & { uploadId: string }) => {
+      setPublishEntries((current) => current.map((entry) => (
+        entry.uploadId === event.uploadId ? { ...entry, progress: event } : entry
+      )));
+      setPublishNow(Date.now());
+    });
+    return () => unsubscribe?.();
+  }, []);
+
+  useEffect(() => {
+    if (step !== "publishing") return;
+    setPublishNow(Date.now());
+    const timer = window.setInterval(() => setPublishNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [step]);
+
+  const availableSessions = useMemo(
     () => allSessions.filter((session) => !excludedFolders.includes(session.folder)),
     [allSessions, excludedFolders],
   );
 
+  const visibleSessions = useMemo(() => {
+    const needle = query.trim().toLocaleLowerCase();
+    if (!needle) return availableSessions;
+    return availableSessions.filter((session) =>
+      `${session.firstMessage} ${session.folder} ${session.agent}`.toLocaleLowerCase().includes(needle),
+    );
+  }, [availableSessions, query]);
+
   const selectedIds = useMemo(
     () =>
-      visibleSessions
+      availableSessions
         .filter((session) => selected[session.id] && !session.tooLarge)
         .map((session) => session.id),
-    [visibleSessions, selected],
+    [availableSessions, selected],
   );
-
-  const defaultChecked = useCallback((session: TraceSession) => {
-    if (PERSONAL_FOLDER_PATTERN.test(session.folder)) return false;
-    if (PERSONAL_FOLDER_PATTERN.test(session.path)) return false;
-    return true;
-  }, []);
 
   const requestInspect = useCallback((session: TraceSession | undefined | null) => {
     if (!session) return;
@@ -268,22 +371,33 @@ export function TracesRoute() {
   }, []);
 
   const runScan = async () => {
+    cleaningRunRef.current += 1;
     setStep("scanning");
     setScanError(null);
     setBusy(true);
+    setQuery("");
     try {
       const result = await invokeTraces("tracesScan", { since: "6mo" });
       setScan(result);
       const initial: Record<string, boolean> = {};
+      const agentFolds: Record<string, boolean> = {};
+      const folderFolds: Record<string, boolean> = {};
+      const flat = (result.agents ?? []).flatMap((group: any) => group.sessions ?? []);
+      const first = flat.find((session: TraceSession) => !session.tooLarge) ?? flat[0];
       for (const group of result.agents ?? []) {
+        agentFolds[group.agent] = !first || !group.sessions.some((session: TraceSession) => session.id === first.id);
         for (const session of group.sessions ?? []) {
-          initial[session.id] = defaultChecked(session);
+          initial[session.id] = false;
+          folderFolds[`${session.agent}:${session.folder}`] = session.folder !== first?.folder;
         }
       }
       setSelected(initial);
-      // Open the first session automatically so the pane is never empty.
-      const flat = (result.agents ?? []).flatMap((group: any) => group.sessions ?? []);
-      requestInspect(flat.find((s: TraceSession) => !s.tooLarge) ?? flat[0]);
+      setApproved({});
+      setCleaning({});
+      setCleanedPreviews({});
+      setCollapsedAgents(agentFolds);
+      setCollapsedFolders(folderFolds);
+      requestInspect(first);
       setStep("select");
     } catch (err) {
       setScanError(err instanceof Error ? err.message : String(err));
@@ -293,47 +407,59 @@ export function TracesRoute() {
     }
   };
 
-  const startCleaning = () => {
+  useEffect(() => () => {
+    cleaningRunRef.current += 1;
+  }, []);
+
+  const startCleaning = async () => {
+    const ids = [...selectedIds];
+    if (ids.length === 0) return;
+    const run = ++cleaningRunRef.current;
     const entries: Record<string, CleanEntry> = {};
-    for (const id of selectedIds) entries[id] = { status: "queued" };
+    for (const id of ids) entries[id] = { status: "queued" };
     setCleaning(entries);
-    setManualRedactions({});
+    setApproved({});
+    setReviewError(null);
     setDismissedUnsure({});
     setReviewIndex(0);
     setStep("cleaning");
+
+    const reviewable: string[] = [];
+    for (const id of ids) {
+      if (cleaningRunRef.current !== run) return;
+      const session = allSessions.find((item) => item.id === id);
+      if (!session) {
+        setCleaning((current) => ({
+          ...current,
+          [id]: { status: "error", error: "The session is no longer available. Rescan and try again." },
+        }));
+        continue;
+      }
+      setCleaning((current) => ({ ...current, [id]: { status: "cleaning" } }));
+      try {
+        const prep: PrepResult = await invokeTraces("tracesPrep", { path: session.path });
+        if (cleaningRunRef.current !== run) return;
+        setCleaning((current) => ({ ...current, [id]: { status: "done", prep } }));
+        if (prep.blocked.length === 0) reviewable.push(id);
+      } catch (err) {
+        if (cleaningRunRef.current !== run) return;
+        setCleaning((current) => ({
+          ...current,
+          [id]: { status: "error", error: err instanceof Error ? err.message : String(err) },
+        }));
+      }
+    }
+
+    if (cleaningRunRef.current === run && reviewable.length > 0) {
+      setReviewIndex(0);
+      setStep("review");
+    }
   };
 
-  // Sequentially clean each selected session; the view updates per completion.
-  useEffect(() => {
-    if (step !== "cleaning") return;
-    const nextId = selectedIds.find((id) => cleaning[id]?.status === "queued");
-    if (!nextId) {
-      const timer = window.setTimeout(() => setStep("review"), 400);
-      return () => window.clearTimeout(timer);
-    }
-    let cancelled = false;
-    const session = allSessions.find((s) => s.id === nextId);
-    setCleaning((current) => ({ ...current, [nextId]: { status: "cleaning" } }));
-    invokeTraces("tracesPrep", { path: session?.path })
-      .then((prep: PrepResult) => {
-        if (cancelled) return;
-        setCleaning((current) => ({
-          ...current,
-          [nextId]: { status: "done", prep },
-        }));
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        setCleaning((current) => ({
-          ...current,
-          [nextId]: { status: "error", error: err instanceof Error ? err.message : String(err) },
-        }));
-      });
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- one pass per queued id while in the cleaning step
-  }, [step, cleaning, selectedIds, allSessions]);
+  const cancelCleaning = () => {
+    cleaningRunRef.current += 1;
+    setStep("select");
+  };
 
   const reviewableIds = useMemo(
     () =>
@@ -352,39 +478,88 @@ export function TracesRoute() {
   const currentReviewId = reviewableIds[reviewIndex] ?? null;
   const currentReview = currentReviewId ? cleaning[currentReviewId] : null;
 
-  const reviewSessionMeta = (id: string) => {
+  const goToReview = (index: number) => {
+    setReviewError(null);
+    setReviewIndex(index);
+  };
+
+  const reviewSessionTitle = (id: string) => {
     const session = allSessions.find((s) => s.id === id);
-    return (
-      meta[id] ?? {
-        title: (session?.firstMessage ?? "").slice(0, 90),
-        notes: "",
-        outcome: "unsure",
-      }
-    );
+    return meta[id] ?? (session?.firstMessage ?? "").slice(0, 90);
   };
 
   const redactUnsure = async (text: string) => {
     if (!currentReviewId || !currentReview?.prep) return;
+    const id = currentReviewId;
     const kind = kindForText(text);
+    setReviewError(null);
     try {
       const result = await invokeTraces("tracesRedact", {
         file: currentReview.prep.cleanedPath,
         text,
         kind,
       });
-      setManualRedactions((current) => ({
-        ...current,
-        [currentReviewId]: [
-          ...(current[currentReviewId] ?? []),
-          { kind, placeholder: result.placeholder, count: result.count },
-        ],
-      }));
+      setCleaning((current) => {
+        const prep = current[id]?.prep;
+        if (!prep) return current;
+        return {
+          ...current,
+          [id]: {
+            ...current[id],
+            prep: {
+              ...prep,
+              replacements: [
+                ...prep.replacements,
+                { kind, placeholder: result.placeholder, original: text, count: result.count },
+              ],
+              counts: { ...prep.counts, [kind]: (prep.counts[kind] ?? 0) + result.count },
+            },
+          },
+        };
+      });
       setDismissedUnsure((current) => ({
         ...current,
-        [currentReviewId]: [...(current[currentReviewId] ?? []), text],
+        [id]: [...(current[id] ?? []), text],
       }));
     } catch (err) {
-      window.alert?.(err instanceof Error ? err.message : String(err));
+      setReviewError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const unredact = async (replacement: PrepReplacement) => {
+    if (!currentReviewId || !currentReview?.prep) return;
+    const id = currentReviewId;
+    setReviewError(null);
+    try {
+      const result = await invokeTraces("tracesUnredact", {
+        file: currentReview.prep.cleanedPath,
+        placeholder: replacement.placeholder,
+      });
+      setCleaning((current) => {
+        const prep = current[id]?.prep;
+        if (!prep) return current;
+        const counts = { ...prep.counts };
+        const remaining = Math.max(0, (counts[replacement.kind] ?? 0) - result.count);
+        if (remaining === 0) delete counts[replacement.kind];
+        else counts[replacement.kind] = remaining;
+        return {
+          ...current,
+          [id]: {
+            ...current[id],
+            prep: {
+              ...prep,
+              replacements: prep.replacements.filter((item) => item.placeholder !== replacement.placeholder),
+              counts,
+            },
+          },
+        };
+      });
+      setDismissedUnsure((current) => ({
+        ...current,
+        [id]: (current[id] ?? []).filter((text) => text !== result.original),
+      }));
+    } catch (err) {
+      setReviewError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -392,71 +567,103 @@ export function TracesRoute() {
     if (reviewIndex + 1 >= reviewableIds.length) {
       setStep("consent");
     } else {
-      setReviewIndex((i) => i + 1);
+      goToReview(reviewIndex + 1);
     }
   };
 
   const approveCurrent = () => {
     const id = currentReviewId;
     if (!id) return;
-    setMeta((current) => ({ ...current, [id]: reviewSessionMeta(id) }));
+    setMeta((current) => ({ ...current, [id]: reviewSessionTitle(id) }));
+    setApproved((current) => ({ ...current, [id]: true }));
     advanceReview();
   };
 
   const skipCurrent = () => {
     const id = currentReviewId;
     if (!id) return;
-    setCleaning((current) => ({ ...current, [id]: { ...current[id], status: "skipped" } }));
+    setApproved((current) => ({ ...current, [id]: false }));
     advanceReview();
   };
 
   const approvedIds = useMemo(
-    () =>
-      selectedIds.filter((id) => {
-        const entry = cleaning[id];
-        return entry?.status === "done" && entry.prep && entry.prep.blocked.length === 0;
-      }),
-    [selectedIds, cleaning],
+    () => reviewableIds.filter((id) => approved[id]),
+    [reviewableIds, approved],
   );
+  const suggestedProjectName = useMemo(() => {
+    const folders = new Set(
+      approvedIds
+        .map((id) => allSessions.find((session) => session.id === id)?.folder ?? "")
+        .filter(Boolean),
+    );
+    return folders.size === 1
+      ? projectSuggestion([...folders][0])
+      : "shared-traces";
+  }, [allSessions, approvedIds]);
+  const resolvedProjectName = normalizeProjectName(projectName || suggestedProjectName);
+
+  const cleaningInProgress =
+    step === "cleaning" && selectedIds.some((id) => ["queued", "cleaning"].includes(cleaning[id]?.status ?? ""));
 
   const runUpload = async (publish: boolean) => {
     setStep("publishing");
-    const entries: PublishEntry[] = [];
-    setPublishEntries(entries);
-    for (const id of approvedIds) {
+    setPublishNow(Date.now());
+    const entries: PublishEntry[] = approvedIds.map((id) => {
       const prep = cleaning[id]?.prep;
-      const session = allSessions.find((s) => s.id === id);
-      const m = meta[id] ?? reviewSessionMeta(id);
+      const session = allSessions.find((item) => item.id === id);
+      return {
+        id,
+        title: reviewSessionTitle(id) || "untitled trace",
+        agent: session?.agent ?? prep?.source.agent ?? "unknown",
+        folder: session?.folder ?? prep?.source.folder ?? "",
+        status: "queued",
+        published: publish,
+      };
+    });
+    setPublishEntries(entries);
+    for (const [index, id] of approvedIds.entries()) {
+      const prep = cleaning[id]?.prep;
+      const uploadId = `${id}:${Date.now()}:${index}`;
+      entries[index] = {
+        ...entries[index],
+        uploadId,
+        status: prep ? "uploading" : "error",
+        error: prep ? undefined : "Cleaned trace data is missing",
+        startedAt: Date.now(),
+      };
+      setPublishEntries([...entries]);
       if (!prep) continue;
       try {
         const result = await invokeTraces("tracesUpload", {
           file: prep.cleanedPath,
-          title: m.title || "untitled trace",
-          notes: m.notes,
-          outcome: m.outcome,
+          title: entries[index].title,
+          project: resolvedProjectName,
           publish,
           anonymous,
+          uploadId,
         });
-        entries.push({
-          id,
-          title: m.title || "untitled trace",
-          agent: session?.agent ?? prep.source.agent,
-          folder: session?.folder ?? prep.source.folder,
-          outcome: m.outcome,
+        entries[index] = {
+          ...entries[index],
+          project: result.project,
+          spanCount: result.spanCount,
+          sessionCapture: result.sessionCapture,
+          replayEvidence: result.replayEvidence,
+          replayEligible: result.replayEligible,
+          replayReasons: result.replayReasons,
+          projectError: result.projectError,
           url: result.url,
-          published: publish,
-        });
+          status: "done",
+          endedAt: Date.now(),
+        };
       } catch (err) {
-        entries.push({
-          id,
-          title: m.title || "untitled trace",
-          agent: session?.agent ?? "unknown",
-          folder: session?.folder ?? "",
-          outcome: m.outcome,
-          error: err instanceof Error ? err.message : String(err),
-          published: publish,
-        });
+        entries[index] = {
+          ...entries[index],
+          error: errorMessage(err),
+          status: "error",
+          endedAt: Date.now(),
+        };
       }
+      setPublishNow(Date.now());
       setPublishEntries([...entries]);
     }
     setStep("done");
@@ -464,15 +671,6 @@ export function TracesRoute() {
 
   const openExternal = (url: string) => {
     void bridge()?.shell?.openExternal?.(url);
-  };
-
-  const copyLinks = async () => {
-    const links = publishEntries.filter((e) => e.url).map((e) => e.url).join("\n");
-    try {
-      await navigator.clipboard.writeText(links);
-    } catch {
-      // clipboard unavailable — leave the list visible for manual copy
-    }
   };
 
   const excludeFolder = (folder: string) => {
@@ -555,88 +753,82 @@ export function TracesRoute() {
   const stepLabel = step === "intro" || step === "done" ? null : STEP_LABELS[step];
 
   const renderSelectList = () => (
-    <div className="space-y-3">
+    <div>
       {scan?.agents.map((group) => {
-        const sessions = group.sessions.filter(
-          (session) => !excludedFolders.includes(session.folder),
-        );
+        const sessions = group.sessions.filter((session) => visibleSessions.includes(session));
         if (sessions.length === 0) return null;
-        const agentCollapsed = Boolean(collapsedAgents[group.agent]);
+        const agentCollapsed = Boolean(collapsedAgents[group.agent]) && !query;
         return (
-          <div key={group.agent} className="overflow-hidden rounded-xl border border-dls-border">
+          <section key={group.agent} className="border-b border-dls-border last:border-b-0">
             <button
               type="button"
               onClick={() =>
                 setCollapsedAgents((current) => ({ ...current, [group.agent]: !agentCollapsed }))
               }
-              className="flex w-full items-center gap-2 border-b border-dls-border bg-dls-hover/40 px-3 py-2 text-left"
+              className="flex h-11 w-full items-center gap-2 px-3 text-left transition-colors hover:bg-dls-hover/40"
+              aria-expanded={!agentCollapsed}
             >
-              {agentCollapsed ? (
-                <ChevronRight className="h-3.5 w-3.5 text-dls-secondary" />
-              ) : (
-                <ChevronRight className="h-3.5 w-3.5 rotate-90 text-dls-secondary" />
-              )}
-              <span className="text-xs font-semibold uppercase tracking-wide text-dls-secondary">
-                {group.agent}
+              <ChevronRight
+                className={`h-4 w-4 text-dls-secondary transition-transform ${agentCollapsed ? "" : "rotate-90"}`}
+              />
+              <span className="flex-1 text-[13px] font-medium text-dls-text">
+                {AGENT_LABELS[group.agent] ?? group.agent}
               </span>
-              <span className="text-[11px] text-dls-secondary">{sessions.length}</span>
+              <span className="text-xs tabular-nums text-dls-secondary">{sessions.length}</span>
             </button>
 
             {!agentCollapsed
               ? [...new Set(sessions.map((session) => session.folder))].map((folder) => {
                   const folderSessions = sessions.filter((session) => session.folder === folder);
-                  const allChecked = folderSessions.every((session) => selected[session.id]);
-                  const folderCollapsed = Boolean(collapsedFolders[folder]);
+                  const selectable = folderSessions.filter((session) => !session.tooLarge);
+                  const allChecked = selectable.length > 0 && selectable.every((session) => selected[session.id]);
+                  const folderKey = `${group.agent}:${folder}`;
+                  const folderCollapsed = Boolean(collapsedFolders[folderKey]) && !query;
                   return (
-                    <div key={folder} className="border-b border-dls-border last:border-b-0">
-                      <div className="flex items-center gap-1.5 bg-dls-hover/20 py-1.5 pl-2 pr-3">
+                    <div key={folderKey} className="border-t border-dls-border/60">
+                      <div className="flex min-h-10 items-center gap-2 bg-dls-hover/20 py-1.5 pl-3 pr-2">
                         <button
                           type="button"
                           onClick={() =>
                             setCollapsedFolders((current) => ({
                               ...current,
-                              [folder]: !folderCollapsed,
+                              [folderKey]: !folderCollapsed,
                             }))
                           }
                           title={folderCollapsed ? "Expand folder" : "Collapse folder"}
-                          className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-dls-secondary hover:bg-dls-hover hover:text-dls-text"
+                          aria-label={folderCollapsed ? `Expand ${folder}` : `Collapse ${folder}`}
+                          className="flex h-6 w-5 shrink-0 items-center justify-center rounded text-dls-secondary hover:text-dls-text"
                         >
-                          {folderCollapsed ? (
-                            <ChevronRight className="h-3 w-3" />
-                          ) : (
-                            <ChevronRight className="h-3 w-3 rotate-90" />
-                          )}
+                          <ChevronRight className={`h-3.5 w-3.5 transition-transform ${folderCollapsed ? "" : "rotate-90"}`} />
                         </button>
-                        <FolderClosed className="h-3.5 w-3.5 shrink-0 text-dls-secondary" />
+                        <FolderClosed className="h-4 w-4 shrink-0 text-dls-secondary" />
                         <input
                           type="checkbox"
                           checked={allChecked}
+                          disabled={selectable.length === 0}
+                          aria-label={`Select all sessions in ${folder}`}
                           onChange={(event) => {
                             const checked = event.target.checked;
                             setSelected((current) => {
                               const updated = { ...current };
-                              for (const session of folderSessions) {
-                                if (!session.tooLarge) updated[session.id] = checked;
-                              }
+                              for (const session of selectable) updated[session.id] = checked;
                               return updated;
                             });
                           }}
                           className="h-3.5 w-3.5 shrink-0 accent-dls-text"
                         />
-                        <span
-                          className="min-w-0 flex-1 truncate text-[13px] font-semibold text-dls-text"
-                          title={folder}
-                        >
+                        <span className="min-w-0 flex-1 truncate text-xs font-semibold text-dls-text" title={folder}>
                           {folder}
                         </span>
-                        <span className="text-[11px] text-dls-secondary">{folderSessions.length}</span>
+                        <span className="text-[11px] tabular-nums text-dls-secondary">{folderSessions.length}</span>
                         <button
                           type="button"
                           onClick={() => excludeFolder(folder)}
-                          title="Hide this folder from future scans"
-                          className="flex h-6 w-6 items-center justify-center rounded text-dls-secondary hover:bg-dls-hover hover:text-dls-text"
+                          title="Hide this folder"
+                          aria-label={`Hide ${folder}`}
+                          className="flex h-7 w-7 items-center justify-center rounded-md text-dls-secondary hover:bg-dls-hover hover:text-dls-text"
                         >
-                          <EyeOff className="h-3 w-3" />
+                          <EyeOff className="h-3.5 w-3.5" />
                         </button>
                       </div>
 
@@ -644,53 +836,39 @@ export function TracesRoute() {
                         ? folderSessions.map((session) => (
                             <div
                               key={session.id}
-                              className={`flex items-center gap-2.5 border-t border-dls-border/60 py-2 pl-9 pr-3 transition-colors hover:bg-dls-hover/40 ${
-                                previewId === session.id ? "bg-dls-hover/40" : ""
+                              className={`flex items-center gap-3 border-t border-dls-border/40 px-3 py-2.5 pl-10 transition-colors ${
+                                previewId === session.id ? "bg-dls-hover/60" : "hover:bg-dls-hover/30"
                               }`}
                             >
                               <input
                                 type="checkbox"
                                 disabled={session.tooLarge}
                                 checked={Boolean(selected[session.id])}
+                                aria-label={`Select ${session.firstMessage || session.id}`}
                                 onChange={(event) =>
-                                  setSelected((current) => ({
-                                    ...current,
-                                    [session.id]: event.target.checked,
-                                  }))
+                                  setSelected((current) => ({ ...current, [session.id]: event.target.checked }))
                                 }
                                 className="h-3.5 w-3.5 shrink-0 accent-dls-text"
                               />
                               <button
                                 type="button"
-                                onClick={() =>
-                                  setPreviewId(previewId === session.id ? null : session.id)
-                                }
+                                onClick={() => requestInspect(session)}
                                 className="min-w-0 flex-1 text-left"
+                                title={session.path}
                               >
-                                <span className="block truncate text-[13px] text-dls-text">
-                                  {session.firstMessage || "(no preview)"}
+                                <span className="flex items-center gap-2">
+                                  <span className="min-w-0 truncate text-[13px] text-dls-text">
+                                    {session.firstMessage || "Untitled session"}
+                                  </span>
                                   {session.tooLarge ? (
-                                    <span className="ml-1.5 text-[11px] text-amber-500">too large</span>
+                                    <span className="shrink-0 text-[11px] text-amber-500">Too large</span>
                                   ) : null}
                                 </span>
-                                <span className="block text-[11px] text-dls-secondary">
-                                  {sessionDate(session.mtimeMs)} · {session.messageCount} msgs ·{" "}
-                                  {formatBytes(session.sizeBytes)}
+                                <span className="mt-0.5 block text-[11px] text-dls-secondary">
+                                  {sessionDate(session.mtimeMs)} · {session.messageCount} messages · {formatBytes(session.sizeBytes)}
                                 </span>
                               </button>
-                              <button
-                                type="button"
-                                onClick={() => requestInspect(session)}
-                                title="Inspect this session's transcript"
-                                className={`flex h-7 shrink-0 items-center gap-1 rounded-md border px-2 text-[11px] transition-colors ${
-                                  previewId === session.id && inspect?.id === session.id
-                                    ? "border-dls-text text-dls-text"
-                                    : "border-dls-border text-dls-secondary hover:bg-dls-hover hover:text-dls-text"
-                                }`}
-                              >
-                                <Eye className="h-3 w-3" />
-                                Inspect
-                              </button>
+                              <ChevronRight className={`h-3.5 w-3.5 shrink-0 ${previewId === session.id ? "text-dls-text" : "text-dls-secondary/50"}`} />
                             </div>
                           ))
                         : null}
@@ -698,7 +876,7 @@ export function TracesRoute() {
                   );
                 })
               : null}
-          </div>
+          </section>
         );
       })}
     </div>
@@ -709,12 +887,8 @@ export function TracesRoute() {
       <header className="z-10 flex h-12 shrink-0 items-center justify-between border-b border-dls-border px-4 md:px-6">
         <div className="flex min-w-0 items-center gap-3">
           <UploadCloud className="h-4 w-4 shrink-0 text-dls-secondary" />
-          <h1 className="truncate text-[15px] font-semibold text-dls-text">Share Traces</h1>
-          {stepLabel ? (
-            <span className="rounded-full border border-dls-border px-2 py-0.5 text-[11px] text-dls-secondary">
-              {stepLabel}
-            </span>
-          ) : null}
+          <h1 className="truncate text-[15px] font-semibold text-dls-text">Share traces</h1>
+          {stepLabel ? <span className="text-xs text-dls-secondary">{stepLabel}</span> : null}
         </div>
         <button
           type="button"
@@ -730,74 +904,115 @@ export function TracesRoute() {
 
       {step === "select" && scan ? (
         <>
-          <div className="flex min-h-0 flex-1 flex-col xl:flex-row">
+          <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
+            <section className="flex min-h-[320px] min-w-0 flex-1 flex-col">
+              <div className="shrink-0 space-y-3 border-b border-dls-border px-4 py-4 md:px-6">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-base font-semibold text-dls-text">Choose sessions</h2>
+                    <p className="mt-0.5 text-xs text-dls-secondary">
+                      {availableSessions.length} sessions from {scan.agents.length} agents
+                    </p>
+                  </div>
+                  <Button variant="ghost" className="h-8 px-3 text-xs" onClick={() => void runScan()}>
+                    <ScanSearch className="h-3.5 w-3.5" />
+                    Rescan
+                  </Button>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative min-w-48 flex-1">
+                    <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-dls-secondary" />
+                    <input
+                      type="search"
+                      value={query}
+                      onChange={(event) => setQuery(event.target.value)}
+                      placeholder="Filter by task or folder"
+                      aria-label="Filter sessions"
+                      className="h-9 w-full rounded-lg border border-dls-border bg-dls-surface pl-9 pr-3 text-xs text-dls-text placeholder:text-dls-secondary focus:outline-none focus:ring-2 focus:ring-[rgba(var(--dls-accent-rgb),0.2)]"
+                    />
+                  </div>
+                  <Button
+                    variant="ghost"
+                    className="h-8 px-2 text-xs"
+                    disabled={visibleSessions.every((session) => session.tooLarge || selected[session.id])}
+                    onClick={() =>
+                      setSelected((current) => {
+                        const next = { ...current };
+                        for (const session of visibleSessions) if (!session.tooLarge) next[session.id] = true;
+                        return next;
+                      })
+                    }
+                  >
+                    Select visible
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    className="h-8 px-2 text-xs"
+                    disabled={selectedIds.length === 0}
+                    onClick={() => setSelected({})}
+                  >
+                    Clear
+                  </Button>
+                </div>
+                {excludedFolders.length > 0 ? (
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] text-dls-secondary">
+                    <span>Hidden:</span>
+                    {excludedFolders.map((folder) => (
+                      <button
+                        key={folder}
+                        type="button"
+                        onClick={() => restoreFolder(folder)}
+                        title="Show this folder again"
+                        className="max-w-56 truncate rounded-lg border border-dls-border bg-dls-surface px-2.5 py-1 hover:bg-dls-hover hover:text-dls-text"
+                      >
+                        {folder} ×
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+
+              <div className="min-h-0 flex-1 overflow-y-auto">
+                {visibleSessions.length === 0 ? (
+                  <div className="flex h-full min-h-48 flex-col items-center justify-center gap-2 px-6 text-center">
+                    <p className="text-sm font-medium text-dls-text">No matching sessions</p>
+                    <p className="text-xs text-dls-secondary">
+                      {query ? "Try a different task or folder name." : "No sessions are available in the scanned folders."}
+                    </p>
+                  </div>
+                ) : (
+                  renderSelectList()
+                )}
+              </div>
+            </section>
+
             {previewId ? (
-              <div className="max-h-[45vh] shrink-0 overflow-y-auto border-b border-dls-border px-4 py-3 xl:hidden">
-                <SessionInspector key={previewId} {...inspectorData} closable onClose={() => setPreviewId(null)} />
-              </div>
+              <aside className="flex max-h-[42vh] min-h-64 shrink-0 flex-col border-t border-dls-border lg:hidden">
+                <SessionInspector key={`mobile-${previewId}`} {...inspectorData} />
+              </aside>
             ) : null}
-
-            <div className="min-w-0 flex-1 overflow-y-auto px-4 py-4 md:px-6">
-              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                <p className="text-sm text-dls-secondary">
-                  {scan.totalSessions} sessions · {scan.agents.length} agent
-                  {scan.agents.length === 1 ? "" : "s"} · {(scan.durationMs / 1000).toFixed(1)} s
-                </p>
-                <Button variant="ghost" onClick={() => void runScan()}>
-                  Rescan
-                </Button>
-              </div>
-
-              {excludedFolders.length > 0 ? (
-                <div className="mb-3 flex flex-wrap items-center gap-1.5">
-                  <span className="text-xs text-dls-secondary">Hidden folders:</span>
-                  {excludedFolders.map((folder) => (
-                    <button
-                      key={folder}
-                      type="button"
-                      onClick={() => restoreFolder(folder)}
-                      title="Show this folder again"
-                      className="rounded-full border border-dls-border px-2 py-0.5 text-[11px] text-dls-secondary hover:border-dls-text hover:text-dls-text"
-                    >
-                      {folder} ✕
-                    </button>
-                  ))}
-                </div>
-              ) : null}
-
-              {visibleSessions.length === 0 ? (
-                <div className="rounded-xl border border-dls-border px-4 py-12 text-center text-sm text-dls-secondary">
-                  No sessions left — every folder is hidden or nothing was found in the scanned
-                  stores.
-                </div>
-              ) : (
-                renderSelectList()
-              )}
-            </div>
-
             <div
               onPointerDown={startInspectorResize}
-              title="Drag to resize"
-              className="hidden w-1 shrink-0 cursor-col-resize transition-colors hover:bg-dls-border xl:block"
+              title="Drag to resize transcript"
+              className="hidden w-1 shrink-0 cursor-col-resize transition-colors hover:bg-dls-border lg:block"
             />
             <aside
-              className="hidden shrink-0 overflow-y-auto border-l border-dls-border px-4 py-4 xl:block"
+              className="hidden min-h-0 shrink-0 border-l border-dls-border lg:flex lg:flex-col"
               style={{ width: inspectorWidth }}
             >
               <SessionInspector key={previewId ?? "none"} {...inspectorData} />
             </aside>
           </div>
 
-          <div className="flex shrink-0 items-center justify-between gap-3 border-t border-dls-border px-4 py-3 md:px-6">
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-dls-border px-4 py-3 md:px-6">
             <span className="text-xs text-dls-secondary">
-              {selectedIds.length} selected · cleaning runs on this device
+              {selectedIds.length === 0 ? "Select sessions to clean locally" : `${selectedIds.length} selected · local cleaning only`}
             </span>
             <div className="flex items-center gap-2">
-              <Button variant="ghost" onClick={() => setStep("intro")}>
-                Cancel
-              </Button>
-              <Button variant="primary" onClick={startCleaning} disabled={selectedIds.length === 0}>
-                Clean selected ({selectedIds.length})
+              <Button variant="ghost" onClick={() => setStep("intro")}>Cancel</Button>
+              <Button variant="primary" onClick={() => void startCleaning()} disabled={selectedIds.length === 0}>
+                Clean selected
+                <span className="text-xs opacity-70">{selectedIds.length}</span>
                 <ChevronRight className="h-4 w-4" />
               </Button>
             </div>
@@ -805,33 +1020,49 @@ export function TracesRoute() {
         </>
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto w-full max-w-3xl px-4 py-6 md:px-6">
+          <div className="mx-auto w-full max-w-5xl px-4 py-6 md:px-8 md:py-8">
             {step === "intro" ? (
-              <div className="flex flex-col items-center gap-4 py-16 text-center">
-                <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-dls-hover">
-                  <ScanSearch className="h-7 w-7 text-dls-text" />
-                </div>
-                <div className="space-y-1">
-                  <h2 className="text-lg font-semibold text-dls-text">Share agent sessions</h2>
-                  <p className="text-sm text-dls-secondary">
-                    Clean and publish your agent sessions as public-domain (CC0) traces.
+              <section>
+                <div className="max-w-2xl border-b border-dls-border pb-6">
+                  <h2 className="text-lg font-semibold tracking-tight text-dls-text">Share agent sessions</h2>
+                  <p className="mt-2 text-sm leading-6 text-dls-secondary">
+                    Find Claude Code, Kimi Code, and other agent sessions. Choose what to clean,
+                    inspect the result, and approve it before sharing.
                   </p>
                 </div>
+
+                <div className="grid gap-6 border-b border-dls-border py-6 sm:grid-cols-3">
+                  <div>
+                    <p className="text-sm font-medium text-dls-text">1. Choose</p>
+                    <p className="mt-1 text-xs leading-5 text-dls-secondary">Find sessions in known agent folders.</p>
+                  </div>
+                  <div>
+                    <p className="text-sm font-medium text-dls-text">2. Clean</p>
+                    <p className="mt-1 text-xs leading-5 text-dls-secondary">Replace secrets and personal details on this device.</p>
+                  </div>
+                  <div>
+                    <p className="text-sm font-medium text-dls-text">3. Share</p>
+                    <p className="mt-1 text-xs leading-5 text-dls-secondary">Approve the result and confirm public CC0 sharing.</p>
+                  </div>
+                </div>
+
                 {scanError ? (
-                  <div className="flex w-full max-w-md items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-left text-xs text-red-500">
+                  <div className="mb-4 flex items-start gap-2 rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-500">
                     <CircleAlert className="mt-0.5 h-4 w-4 shrink-0" />
-                    <span className="break-all">{scanError}</span>
+                    <span className="break-words">{scanError}</span>
                   </div>
                 ) : null}
-                <Button variant="primary" onClick={() => void runScan()} disabled={busy}>
-                  {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <ScanSearch className="h-4 w-4" />}
-                  Scan for sessions
-                </Button>
-                <p className="flex items-center gap-1.5 text-[11px] text-dls-secondary">
-                  <ShieldCheck className="h-3.5 w-3.5 text-green-500" />
-                  Cleaning runs on this device; nothing uploads without your approval.
-                </p>
-              </div>
+                <div className="flex flex-wrap items-center gap-4 pt-6">
+                  <Button variant="primary" onClick={() => void runScan()} disabled={busy}>
+                    {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <ScanSearch className="h-4 w-4" />}
+                    Find agent sessions
+                  </Button>
+                  <p className="flex items-center gap-1.5 text-xs text-dls-secondary">
+                    <ShieldCheck className="h-3.5 w-3.5 text-green-500" />
+                    Nothing uploads without your approval
+                  </p>
+                </div>
+              </section>
             ) : null}
 
             {step === "scanning" ? (
@@ -842,50 +1073,59 @@ export function TracesRoute() {
             ) : null}
 
             {step === "cleaning" ? (
-              <div className="space-y-3 py-8">
-                <p className="text-sm text-dls-secondary">
-                  Cleaning on this device — nothing is uploaded yet.
-                </p>
-                {selectedIds.map((id) => {
-                  const session = allSessions.find((s) => s.id === id);
-                  const entry = cleaning[id];
-                  return (
-                    <div
-                      key={id}
-                      className="flex items-center gap-3 rounded-lg border border-dls-border px-3 py-2"
-                    >
-                      {entry?.status === "cleaning" || entry?.status === "queued" ? (
-                        <Loader2
-                          className={`h-4 w-4 text-dls-secondary ${entry.status === "cleaning" ? "animate-spin" : ""}`}
-                        />
-                      ) : entry?.status === "done" ? (
-                        <Check className="h-4 w-4 text-green-500" />
-                      ) : (
-                        <CircleAlert className="h-4 w-4 text-red-500" />
-                      )}
-                      <div className="min-w-0 flex-1">
-                        <p className="truncate text-[13px] text-dls-text">
-                          {session?.firstMessage || id}
-                        </p>
-                        <p className="truncate text-[11px] text-dls-secondary">
-                          {entry?.status === "done" && entry.prep
-                            ? `${entry.prep.lineCount} lines · ${Object.entries(entry.prep.counts)
-                                .map(([kind, count]) => `${kind} ×${count}`)
-                                .join(", ") || "no placeholders"}`
-                            : entry?.status === "error"
-                              ? entry.error
-                              : entry?.status === "cleaning"
-                                ? "Scanning for secrets…"
-                                : "Queued"}
-                        </p>
+              <section className="overflow-hidden rounded-[28px] border border-dls-border bg-dls-surface">
+                <div className="border-b border-dls-border px-5 py-5 md:px-6">
+                  <h2 className="text-base font-semibold text-dls-text">
+                    {cleaningInProgress ? "Cleaning selected sessions" : "Cleaning finished"}
+                  </h2>
+                  <p className="mt-1 text-xs text-dls-secondary">
+                    Processing stays on this device. Nothing has been uploaded.
+                  </p>
+                </div>
+                <div>
+                  {selectedIds.map((id) => {
+                    const session = allSessions.find((s) => s.id === id);
+                    const entry = cleaning[id];
+                    return (
+                      <div key={id} className="flex items-start gap-3 border-b border-dls-border/60 px-5 py-3 last:border-b-0 md:px-6">
+                        {entry?.status === "cleaning" || entry?.status === "queued" ? (
+                          <Loader2 className={`mt-0.5 h-4 w-4 shrink-0 text-dls-secondary ${entry.status === "cleaning" ? "animate-spin" : ""}`} />
+                        ) : entry?.status === "done" ? (
+                          <Check className="mt-0.5 h-4 w-4 shrink-0 text-green-500" />
+                        ) : (
+                          <CircleAlert className="mt-0.5 h-4 w-4 shrink-0 text-red-500" />
+                        )}
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-[13px] font-medium text-dls-text">{session?.firstMessage || id}</p>
+                          <p className={`mt-0.5 text-xs ${entry?.status === "error" ? "break-words text-red-500" : "text-dls-secondary"}`}>
+                            {entry?.status === "done" && entry.prep
+                              ? `${entry.prep.lineCount} lines · ${Object.values(entry.prep.counts).reduce((a, b) => a + b, 0)} replacements`
+                              : entry?.status === "error"
+                                ? entry.error
+                                : entry?.status === "cleaning"
+                                  ? "Checking transcript and replacing sensitive values…"
+                                  : "Waiting"}
+                          </p>
+                        </div>
                       </div>
-                    </div>
-                  );
-                })}
-                <Button variant="ghost" onClick={() => setStep("select")}>
-                  Cancel and return to selection
-                </Button>
-              </div>
+                    );
+                  })}
+                </div>
+                {!cleaningInProgress ? (
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-t border-dls-border bg-dls-hover/20 px-5 py-4 md:px-6">
+                    <p className="text-xs text-dls-secondary">
+                      {failedIds.length > 0
+                        ? `${failedIds.length} session${failedIds.length === 1 ? "" : "s"} failed. Read the errors above, then adjust your selection.`
+                        : "No sessions are ready for review. Return to selection and choose another session."}
+                    </p>
+                    <Button variant="outline" onClick={cancelCleaning}>Back to selection</Button>
+                  </div>
+                ) : (
+                  <div className="border-t border-dls-border px-5 py-4 md:px-6">
+                    <Button variant="ghost" onClick={cancelCleaning}>Cancel</Button>
+                  </div>
+                )}
+              </section>
             ) : null}
 
             {step === "review" && currentReviewId && currentReview?.prep ? (
@@ -894,12 +1134,46 @@ export function TracesRoute() {
                   <p className="text-sm text-dls-secondary">
                     Review {reviewIndex + 1} of {reviewableIds.length}
                   </p>
-                  <span className="rounded-full border border-dls-border px-2 py-0.5 text-[11px] text-dls-secondary">
-                    {currentReview.prep.source.agent}
+                  <span className="rounded-md border border-gray-6/70 bg-gray-2/40 px-2 py-0.5 text-[11px] text-dls-secondary">
+                    {AGENT_LABELS[currentReview.prep.source.agent] ?? currentReview.prep.source.agent}
                   </span>
                 </div>
 
-                <div className="rounded-xl border border-dls-border">
+                <div className="flex gap-2 overflow-x-auto pb-1" aria-label="Sessions to review">
+                  {reviewableIds.map((id, index) => {
+                    const session = allSessions.find((item) => item.id === id);
+                    const active = id === currentReviewId;
+                    const decision = approved[id];
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => goToReview(index)}
+                        aria-current={active ? "step" : undefined}
+                        title={session?.firstMessage || id}
+                        className={`min-w-44 flex-1 rounded-lg border px-3 py-2 text-left transition-colors sm:max-w-64 ${
+                          active
+                            ? "border-gray-7 bg-dls-hover/50"
+                            : "border-gray-6/60 bg-gray-2/30 hover:bg-dls-hover/30"
+                        }`}
+                      >
+                        <span className="flex items-center justify-between gap-2 text-[11px] text-dls-secondary">
+                          <span>Session {index + 1}</span>
+                          {decision === true ? (
+                            <Check className="h-3.5 w-3.5 text-green-500" aria-label="Approved" />
+                          ) : decision === false ? (
+                            <X className="h-3.5 w-3.5 text-dls-secondary" aria-label="Not shared" />
+                          ) : null}
+                        </span>
+                        <span className={`mt-1 block truncate text-xs ${active ? "font-medium text-dls-text" : "text-dls-secondary"}`}>
+                          {session?.firstMessage || "Untitled session"}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="overflow-hidden rounded-[28px] border border-dls-border">
                   <div className="border-b border-dls-border px-4 py-3">
                     <p className="truncate text-sm font-medium text-dls-text">
                       {allSessions.find((s) => s.id === currentReviewId)?.firstMessage ||
@@ -916,19 +1190,24 @@ export function TracesRoute() {
                     <div>
                       <p className="mb-1 text-xs font-medium text-dls-text">Replaced</p>
                       <div className="flex flex-wrap gap-1.5">
-                        {[
-                          ...currentReview.prep.replacements,
-                          ...(manualRedactions[currentReviewId] ?? []),
-                        ].map((replacement, index) => (
+                        {currentReview.prep.replacements.map((replacement) => (
                           <span
-                            key={`${replacement.placeholder}-${index}`}
-                            className="rounded-full border border-dls-border px-2 py-0.5 font-mono text-[11px] text-dls-secondary"
+                            key={replacement.placeholder}
+                            className="inline-flex items-center gap-1 rounded-md border border-gray-6/70 bg-gray-2/40 py-0.5 pl-2 pr-1 font-mono text-[11px] text-dls-secondary"
                           >
-                            {replacement.placeholder} ×{replacement.count}
+                            <span>{replacement.placeholder}{replacement.count > 1 ? ` ×${replacement.count}` : ""}</span>
+                            <button
+                              type="button"
+                              onClick={() => void unredact(replacement)}
+                              title={`Undo ${replacement.placeholder}`}
+                              aria-label={`Undo ${replacement.placeholder}`}
+                              className="flex h-5 w-5 items-center justify-center rounded text-dls-secondary hover:bg-dls-hover hover:text-dls-text"
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
                           </span>
                         ))}
-                        {currentReview.prep.replacements.length === 0 &&
-                        (manualRedactions[currentReviewId] ?? []).length === 0 ? (
+                        {currentReview.prep.replacements.length === 0 ? (
                           <span className="text-[11px] text-dls-secondary">
                             nothing matched the rules
                           </span>
@@ -949,7 +1228,7 @@ export function TracesRoute() {
                             type="button"
                             onClick={() => void redactUnsure(item.text)}
                             title={`Appears on line ${item.line}`}
-                            className="mr-1.5 mb-1.5 inline-flex items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] text-amber-500 hover:bg-amber-500/20"
+                            className="mr-1.5 mb-1.5 inline-flex items-center gap-1 rounded-md border border-gray-6/70 bg-gray-2/40 px-2 py-1 text-[11px] text-dls-secondary hover:bg-dls-hover hover:text-dls-text"
                           >
                             {item.text}
                             <span className="opacity-60">L{item.line}</span>
@@ -972,19 +1251,27 @@ export function TracesRoute() {
 
                     <ManualRedactInput onRedact={(text) => void redactUnsure(text)} />
 
-                    <CleanedPreviewPanel file={currentReview.prep.cleanedPath} />
+                    {reviewError ? (
+                      <p role="alert" className="break-words text-xs text-red-500">{reviewError}</p>
+                    ) : null}
+
+                    <CleanedPreviewPanel
+                      key={`${currentReview.prep.cleanedPath}:${currentReview.prep.replacements.map((item) => item.placeholder).join(",")}`}
+                      file={currentReview.prep.cleanedPath}
+                      detailFile={currentReview.prep.detailedPath}
+                    />
                   </div>
                 </div>
 
                 <div className="flex items-center justify-between">
                   <Button variant="ghost" onClick={skipCurrent}>
-                    Skip session
+                    Don’t share
                   </Button>
                   <div className="flex items-center gap-2">
                     <Button
                       variant="ghost"
                       onClick={() =>
-                        reviewIndex > 0 ? setReviewIndex(reviewIndex - 1) : setStep("select")
+                        reviewIndex > 0 ? goToReview(reviewIndex - 1) : setStep("select")
                       }
                     >
                       <ChevronLeft className="h-4 w-4" />
@@ -995,7 +1282,7 @@ export function TracesRoute() {
                       onClick={approveCurrent}
                       disabled={currentReview.prep.blocked.length > 0}
                     >
-                      Approve
+                      {reviewIndex + 1 >= reviewableIds.length ? "Continue to publish" : "Approve & continue"}
                       <ChevronRight className="h-4 w-4" />
                     </Button>
                   </div>
@@ -1026,10 +1313,26 @@ export function TracesRoute() {
                   Ready to publish — {approvedIds.length} of {selectedIds.length} sessions approved
                 </h2>
 
+                <div className="space-y-2">
+                  <label htmlFor="trace-project-name" className="text-sm font-medium text-dls-text">
+                    Project name
+                  </label>
+                  <TextInput
+                    id="trace-project-name"
+                    value={projectName}
+                    placeholder={suggestedProjectName}
+                    maxLength={64}
+                    onChange={(event) => setProjectName(event.target.value)}
+                  />
+                  <p className="text-xs text-dls-secondary">
+                    Public traces join the Cockpit project <span className="font-medium text-dls-text">{resolvedProjectName}</span>. Private drafts use direct links and stay out of Projects.
+                  </p>
+                </div>
+
                 <div className="space-y-3">
                   {approvedIds.map((id) => {
                     const session = allSessions.find((s) => s.id === id);
-                    const m = reviewSessionMeta(id);
+                    const title = reviewSessionTitle(id);
                     return (
                       <div
                         key={id}
@@ -1038,40 +1341,13 @@ export function TracesRoute() {
                         <p className="truncate text-[13px] text-dls-text">
                           {session?.firstMessage || id}
                         </p>
-                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-[minmax(0,1fr)_auto]">
-                          <TextInput
-                            value={m.title}
-                            placeholder="Title: what was the agent asked to do"
-                            onChange={(event) =>
-                              setMeta((current) => ({
-                                ...current,
-                                [id]: { ...m, title: event.target.value },
-                              }))
-                            }
-                          />
-                          <select
-                            value={m.outcome}
-                            onChange={(event) =>
-                              setMeta((current) => ({
-                                ...current,
-                                [id]: { ...m, outcome: event.target.value },
-                              }))
-                            }
-                            className="rounded-lg border border-dls-border bg-dls-surface px-3 py-2 text-sm text-dls-text shadow-sm focus:outline-none"
-                          >
-                            <option value="worked">Worked</option>
-                            <option value="partly">Partly</option>
-                            <option value="failed">Failed</option>
-                            <option value="unsure">Unsure</option>
-                          </select>
-                        </div>
                         <TextInput
-                          value={m.notes}
-                          placeholder="Notes: did it work, where did it go wrong (no private names)"
+                          value={title}
+                          placeholder="Title: what was the agent asked to do"
                           onChange={(event) =>
                             setMeta((current) => ({
                               ...current,
-                              [id]: { ...m, notes: event.target.value },
+                              [id]: event.target.value,
                             }))
                           }
                         />
@@ -1118,7 +1394,7 @@ export function TracesRoute() {
                     Back to review
                   </Button>
                   <div className="flex flex-wrap items-center gap-2">
-                    <Button variant="outline" onClick={() => void runUpload(false)}>
+                    <Button variant="outline" onClick={() => void runUpload(false)} disabled={approvedIds.length === 0}>
                       Save drafts only
                     </Button>
                     <Button
@@ -1137,29 +1413,37 @@ export function TracesRoute() {
               <div className="space-y-3 py-8">
                 <p className="text-sm text-dls-secondary">
                   {publishEntries.every((entry) => !entry.error)
-                    ? "Publishing…"
-                    : "Publishing (some failed)…"}
+                    ? "Publishing… · no fixed time limit"
+                    : "Publishing (some failed)… · no fixed time limit"}
                 </p>
                 {approvedIds.map((id, index) => {
                   const entry = publishEntries[index];
-                  const m = meta[id] ?? reviewSessionMeta(id);
+                  const title = reviewSessionTitle(id);
                   return (
                     <div
                       key={id}
                       className="flex items-center gap-3 rounded-lg border border-dls-border px-3 py-2"
                     >
-                      {!entry ? (
-                        <Loader2 className="h-4 w-4 animate-spin text-dls-secondary" />
-                      ) : entry.error ? (
-                        <CircleAlert className="h-4 w-4 text-red-500" />
+                      {entry?.error ? (
+                        <CircleAlert className="h-4 w-4 shrink-0 text-red-500" />
+                      ) : entry?.status === "done" ? (
+                        <Check className="h-4 w-4 shrink-0 text-green-500" />
                       ) : (
-                        <Check className="h-4 w-4 text-green-500" />
+                        <Loader2 className={`h-4 w-4 shrink-0 text-dls-secondary ${entry?.status === "uploading" ? "animate-spin" : ""}`} />
                       )}
                       <div className="min-w-0 flex-1">
-                        <p className="truncate text-[13px] text-dls-text">{m.title || id}</p>
+                        <p className="truncate text-[13px] text-dls-text">{title || id}</p>
                         <p className="truncate text-[11px] text-dls-secondary">
-                          {entry?.error ?? entry?.url ?? "Waiting…"}
+                          {publishStatusText(entry, publishNow)}
                         </p>
+                        {entry?.status === "uploading" && entry.progress && entry.progress.totalSpans > 0 ? (
+                          <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-dls-hover">
+                            <div
+                              className="h-full rounded-full bg-blue-500 transition-[width] duration-300"
+                              style={{ width: `${Math.min(100, entry.progress.uploadedSpans / entry.progress.totalSpans * 100)}%` }}
+                            />
+                          </div>
+                        ) : null}
                       </div>
                     </div>
                   );
@@ -1171,14 +1455,28 @@ export function TracesRoute() {
               <div className="space-y-5 py-6">
                 <div className="space-y-1">
                   <h2 className="text-base font-semibold text-dls-text">
-                    {publishEntries.filter((entry) => !entry.error).length} of{" "}
-                    {publishEntries.length} traces{" "}
-                    {publishEntries[0]?.published ? "published" : "saved as drafts"}
+                    {publishEntries.every((entry) => entry.error)
+                      ? publishEntries[0]?.published ? "No traces published" : "No drafts saved"
+                      : `${publishEntries.filter((entry) => !entry.error).length} of ${publishEntries.length} traces ${publishEntries[0]?.published ? "published" : "saved as drafts"}`}
                   </h2>
                   <p className="text-xs text-dls-secondary">
-                    Stored in the trace collector — one link per trace below. Public traces are
-                    CC0 and cannot be recalled.
+                    {publishEntries.every((entry) => entry.error)
+                      ? "Nothing was stored. Read the error below, then return to the publish step to retry."
+                      : publishEntries[0]?.published
+                        ? "Published traces are public CC0 and cannot be recalled. Use the links below to inspect them."
+                        : "Private drafts were stored in the trace collector. Use the links below to inspect them."}
                   </p>
+                  {publishEntries.some((entry) => !entry.error && entry.project) ? (
+                    <p className="text-xs text-dls-secondary">
+                      Cockpit project: <span className="font-medium text-dls-text">{publishEntries.find((entry) => !entry.error && entry.project)?.project}</span>
+                    </p>
+                  ) : publishEntries.some((entry) => !entry.error) ? (
+                    <p className="text-xs text-dls-secondary">
+                      {publishEntries[0]?.published
+                        ? "The shared traces were published, but Cockpit project capture was not confirmed. Use the direct links below."
+                        : "Private drafts stay out of Cockpit Projects. Use the direct links below to inspect them."}
+                    </p>
+                  ) : null}
                 </div>
 
                 <div className="space-y-2">
@@ -1195,12 +1493,27 @@ export function TracesRoute() {
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <p className="truncate text-[13px] text-dls-text">{entry.title}</p>
-                          <span className="rounded-full border border-dls-border px-1.5 py-px text-[10px] text-dls-secondary">
+                          <span className="rounded-md border border-gray-6/70 bg-gray-2/40 px-1.5 py-px text-[10px] text-dls-secondary">
                             {entry.agent}
                           </span>
+                          {entry.spanCount !== undefined ? (
+                            <span className="rounded-md border border-gray-6/70 bg-gray-2/40 px-1.5 py-px text-[10px] text-dls-secondary">
+                              {entry.spanCount} HALO spans
+                            </span>
+                          ) : null}
+                          {entry.sessionCapture === "complete" ? (
+                            <span className="rounded-md border border-gray-6/70 bg-gray-2/40 px-1.5 py-px text-[10px] text-dls-secondary">
+                              Session complete
+                            </span>
+                          ) : null}
+                          {entry.replayEligible ? (
+                            <span className="rounded-md border border-gray-6/70 bg-gray-2/40 px-1.5 py-px text-[10px] text-dls-secondary">
+                              Replay ready
+                            </span>
+                          ) : null}
                           {entry.folder ? (
                             <span
-                              className="max-w-40 truncate rounded-full border border-dls-border px-1.5 py-px text-[10px] text-dls-secondary"
+                              className="max-w-40 truncate rounded-md border border-gray-6/70 bg-gray-2/40 px-1.5 py-px text-[10px] text-dls-secondary"
                               title={entry.folder}
                             >
                               {entry.folder}
@@ -1227,26 +1540,26 @@ export function TracesRoute() {
                             {entry.url}
                           </button>
                         ) : (
-                          <p className="mt-0.5 truncate text-[11px] text-red-500">{entry.error}</p>
+                          <p className="mt-1 break-words text-xs leading-5 text-red-500">{entry.error}</p>
                         )}
+                        {entry.projectError ? (
+                          <p className="mt-1 break-words text-xs leading-5 text-amber-500">{entry.projectError}</p>
+                        ) : null}
                       </div>
                     </div>
                   ))}
                 </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-dls-border pt-4">
-                  <Button variant="outline" onClick={() => void copyLinks()}>
-                    <Copy className="h-4 w-4" />
-                    Copy all links
+                <div className="flex flex-wrap items-center justify-end gap-2 border-t border-dls-border pt-4">
+                  {publishEntries.some((entry) => entry.error) ? (
+                    <Button variant="outline" onClick={() => setStep("consent")}>Back to publish</Button>
+                  ) : null}
+                  <Button variant="ghost" onClick={() => setStep("select")}>
+                    Share more
                   </Button>
-                  <div className="flex items-center gap-2">
-                    <Button variant="ghost" onClick={() => setStep("select")}>
-                      Share more
-                    </Button>
-                    <Button variant="primary" onClick={() => navigate("/session")}>
-                      Close
-                    </Button>
-                  </div>
+                  <Button variant="primary" onClick={() => navigate("/session")}>
+                    Close
+                  </Button>
                 </div>
               </div>
             ) : null}
@@ -1287,7 +1600,7 @@ function PlaceholderText({ text }: { text: string }) {
   return (
     <>
       {parts.map((part, index) =>
-        PLACEHOLDER_PATTERN.test(part) ? (
+        PLACEHOLDER_PART_PATTERN.test(part) ? (
           <span
             key={index}
             className="rounded bg-green-500/15 px-1 font-mono text-[11px] text-green-500"
@@ -1318,68 +1631,60 @@ function RoleBadge({ role }: { role: string }) {
   );
 }
 
-/**
- * Session transcript inspector. Presentational: the parent owns the data and
- * the scroll container — this component never scrolls itself. `key` it by
- * session id so the raw/cleaned toggle resets per session.
- */
+/** Key the inspector by session id so each transcript opens in raw mode. */
 function SessionInspector({
   session,
   inspect,
   cleanedPreview,
   onLoadCleaned,
-  closable,
-  onClose,
 }: {
   session: TraceSession | null;
   inspect: { id: string; loading: boolean; error?: string; data?: TraceInspectResult } | null;
   cleanedPreview?: CleanedPreview;
   onLoadCleaned: () => void;
-  closable?: boolean;
-  onClose?: () => void;
 }) {
   const [mode, setMode] = useState<"raw" | "cleaned">("raw");
 
   if (!session) {
     return (
-      <div className="rounded-xl border border-dls-border px-3 py-8 text-center text-xs leading-relaxed text-dls-secondary">
-        Select a session to read its transcript here before deciding. Nothing is uploaded in this
-        step.
+      <div className="flex h-full items-center justify-center px-6 text-center text-xs text-dls-secondary">
+        Choose a session to read its transcript.
       </div>
     );
   }
 
   const showCleaned = mode === "cleaned";
   const cleanedReady = Boolean(cleanedPreview?.lines);
+  const cleanedLines = (cleanedPreview?.lines ?? []).map((line): TraceInspectLine => {
+    try {
+      const record = JSON.parse(line);
+      return { role: String(record.role ?? "unknown"), text: String(record.text ?? "") };
+    } catch {
+      return { role: "unknown", text: line };
+    }
+  });
+  const lines = showCleaned ? cleanedLines : (inspect?.data?.lines ?? []);
 
   return (
-    <div className="rounded-xl border border-dls-border">
-      <div className="space-y-1 border-b border-dls-border px-3 py-2.5">
-        <div className="flex items-center justify-between gap-2">
-          <span className="truncate text-[13px] font-medium text-dls-text">
-            {session.firstMessage || "(no preview)"}
-          </span>
-          {closable && onClose ? (
-            <button
-              type="button"
-              onClick={onClose}
-              title="Close inspector"
-              className="shrink-0 text-dls-secondary hover:text-dls-text"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          ) : null}
+    <div className="flex h-full min-h-0 flex-col">
+      <div className="shrink-0 space-y-3 border-b border-dls-border px-4 py-4">
+        <div title={session.path}>
+          <p className="truncate text-[13px] font-medium text-dls-text">
+            {session.firstMessage || "Untitled session"}
+          </p>
+          <p className="mt-1 truncate text-[11px] text-dls-secondary">
+            {AGENT_LABELS[session.agent] ?? session.agent} · {session.folder}
+          </p>
         </div>
-        <p className="break-all text-[11px] leading-relaxed text-dls-secondary">{session.path}</p>
-        <div className="flex items-center gap-1.5 pt-1">
+        <div className="flex w-fit rounded-lg bg-dls-hover/50 p-1">
           <button
             type="button"
             onClick={() => setMode("raw")}
-            className={`rounded-md px-2 py-1 text-[11px] ${
-              !showCleaned ? "bg-dls-text text-dls-surface" : "text-dls-secondary hover:bg-dls-hover"
+            className={`rounded-md px-3 py-1.5 text-[11px] transition-colors ${
+              !showCleaned ? "bg-dls-surface text-dls-text shadow-sm" : "text-dls-secondary hover:text-dls-text"
             }`}
           >
-            Raw transcript
+            Transcript
           </button>
           <button
             type="button"
@@ -1387,109 +1692,111 @@ function SessionInspector({
               setMode("cleaned");
               if (!cleanedReady) onLoadCleaned();
             }}
-            className={`rounded-md px-2 py-1 text-[11px] ${
-              showCleaned ? "bg-dls-text text-dls-surface" : "text-dls-secondary hover:bg-dls-hover"
+            className={`rounded-md px-3 py-1.5 text-[11px] transition-colors ${
+              showCleaned ? "bg-dls-surface text-dls-text shadow-sm" : "text-dls-secondary hover:text-dls-text"
             }`}
           >
-            Cleaning preview
+            Cleaned preview
           </button>
         </div>
       </div>
 
-      <div className="px-3 py-2">
-        {!showCleaned ? (
-          inspect?.loading ? (
-            <div className="flex items-center gap-2 py-6 text-xs text-dls-secondary">
-              <Loader2 className="h-3.5 w-3.5 animate-spin" /> Reading transcript…
-            </div>
-          ) : inspect?.error ? (
-            <p className="py-4 text-xs text-red-500">{inspect.error}</p>
-          ) : inspect?.data ? (
-            <div className="space-y-2">
-              <p className="text-[10px] uppercase tracking-wide text-dls-secondary">
-                {inspect.data.agent} · {inspect.data.lineCount} lines
-                {inspect.data.truncated ? " · showing first 400" : ""} · local only
-              </p>
-              {inspect.data.lines.map((line, index) => (
-                <div key={index} className="flex items-start gap-2">
+      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
+        {showCleaned && cleanedPreview?.loading ? (
+          <div className="flex items-center gap-2 py-6 text-xs text-dls-secondary">
+            <Loader2 className="h-3.5 w-3.5 animate-spin" /> Cleaning on this device…
+          </div>
+        ) : showCleaned && cleanedPreview?.error ? (
+          <p className="break-words py-4 text-xs text-red-500">{cleanedPreview.error}</p>
+        ) : !showCleaned && inspect?.loading ? (
+          <div className="flex items-center gap-2 py-6 text-xs text-dls-secondary">
+            <Loader2 className="h-3.5 w-3.5 animate-spin" /> Reading transcript…
+          </div>
+        ) : !showCleaned && inspect?.error ? (
+          <p className="break-words py-4 text-xs text-red-500">{inspect.error}</p>
+        ) : lines.length > 0 ? (
+          <div>
+            <p className="mb-4 text-[11px] text-dls-secondary">
+              {showCleaned
+                ? "Preview of the local cleaned transcript"
+                : `${inspect?.data?.lineCount ?? lines.length} messages${inspect?.data?.truncated ? " · first 400 shown" : ""}`}
+            </p>
+            <div className="space-y-4">
+              {lines.map((line, index) => (
+                <div key={index}>
                   <RoleBadge role={line.role} />
-                  <p className="min-w-0 flex-1 whitespace-pre-wrap break-words text-[12px] leading-relaxed text-dls-text">
-                    {line.text}
+                  <p className="mt-1.5 whitespace-pre-wrap break-words text-[12px] leading-5 text-dls-text">
+                    <PlaceholderText text={line.text} />
                   </p>
                 </div>
               ))}
             </div>
-          ) : (
-            <p className="py-4 text-xs text-dls-secondary">Press Inspect on a session to load it.</p>
-          )
-        ) : cleanedPreview?.loading ? (
-          <div className="flex items-center gap-2 py-6 text-xs text-dls-secondary">
-            <Loader2 className="h-3.5 w-3.5 animate-spin" /> Running local cleaning…
-          </div>
-        ) : cleanedPreview?.error ? (
-          <p className="py-4 text-xs text-red-500">{cleanedPreview.error}</p>
-        ) : cleanedPreview?.lines ? (
-          <div className="space-y-2">
-            <p className="text-[10px] uppercase tracking-wide text-dls-secondary">
-              Cleaned preview — what would be published
-            </p>
-            {cleanedPreview.lines.map((line, index) => (
-              <p
-                key={index}
-                className="whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-dls-text"
-              >
-                <PlaceholderText text={line} />
-              </p>
-            ))}
           </div>
         ) : (
-          <p className="py-4 text-xs text-dls-secondary">Cleaning preview not loaded.</p>
+          <p className="py-4 text-xs text-dls-secondary">No conversation messages found in this session.</p>
         )}
       </div>
     </div>
   );
 }
 
-/** Expandable viewer for a cleaned file (used in the review step). */
-function CleanedPreviewPanel({ file }: { file: string }) {
+/** Expandable viewer for the normalized and detailed redacted files. */
+function CleanedPreviewPanel({ file, detailFile }: { file: string; detailFile?: string }) {
   const [open, setOpen] = useState(false);
+  const [mode, setMode] = useState<"conversation" | "details">("conversation");
   const [state, setState] = useState<CleanedPreview>({ loading: false });
+  const activeFile = mode === "details" && detailFile ? detailFile : file;
 
-  const toggle = () => {
-    const next = !open;
-    setOpen(next);
-    if (next && !state.lines && !state.loading) {
-      setState({ loading: true });
-      invokeTraces("tracesReadCleaned", { file })
-        .then((result: { content: string }) => {
-          setState({
-            loading: false,
-            lines: result.content.split("\n").filter(Boolean),
-          });
-        })
-        .catch((err) => {
-          setState({
-            loading: false,
-            error: err instanceof Error ? err.message : String(err),
-          });
-        });
-    }
-  };
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    setState({ loading: true });
+    invokeTraces("tracesReadCleaned", { file: activeFile })
+      .then((result: { content: string }) => {
+        if (!cancelled) {
+          setState({ loading: false, lines: result.content.split("\n").filter(Boolean) });
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setState({ loading: false, error: err instanceof Error ? err.message : String(err) });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeFile, open]);
 
   return (
     <div>
-      <button
-        type="button"
-        onClick={toggle}
-        className="flex items-center gap-1.5 text-xs text-dls-secondary underline-offset-2 hover:text-dls-text hover:underline"
-      >
-        {open ? (
-          <ChevronRight className="h-3.5 w-3.5 rotate-90" />
-        ) : (
-          <ChevronRight className="h-3.5 w-3.5" />
-        )}
-        View cleaned content
-      </button>
+      <div className="flex flex-wrap items-center gap-3">
+        <button
+          type="button"
+          onClick={() => setOpen((current) => !current)}
+          className="flex items-center gap-1.5 text-xs text-dls-secondary underline-offset-2 hover:text-dls-text hover:underline"
+        >
+          <ChevronRight className={`h-3.5 w-3.5 ${open ? "rotate-90" : ""}`} />
+          View cleaned content
+        </button>
+        {open && detailFile ? (
+          <div className="flex rounded-lg bg-dls-hover/50 p-0.5">
+            <button
+              type="button"
+              onClick={() => setMode("conversation")}
+              className={`rounded-md px-2 py-1 text-[11px] ${mode === "conversation" ? "bg-dls-surface text-dls-text" : "text-dls-secondary"}`}
+            >
+              Conversation
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode("details")}
+              className={`rounded-md px-2 py-1 text-[11px] ${mode === "details" ? "bg-dls-surface text-dls-text" : "text-dls-secondary"}`}
+            >
+              Full details
+            </button>
+          </div>
+        ) : null}
+      </div>
       {open ? (
         <div className="mt-2 max-h-72 overflow-y-auto rounded-lg border border-dls-border bg-dls-hover/20 p-3">
           {state.loading ? (

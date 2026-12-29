@@ -5,19 +5,21 @@
  *   traces scan [--since 6mo] [--root <dir>]...
  *   traces prep <session-path>
  *   traces redact <cleaned-file> <exact-text> [--as KIND]
- *   traces upload <cleaned-file> --title T [--notes N] [--outcome worked|partly|failed|unsure]
+ *   traces unredact <cleaned-file> <placeholder>
+ *   traces upload <cleaned-file> --title T [--project P] [--notes N] [--outcome worked|partly|failed|unknown]
  *               [--publish] [--anonymous]
  *   traces delete <id> [--yes]
  *   traces status
  */
 
-import { readFileSync, writeFileSync } from 'node:fs';
-import { prepTraceSession, tracesWorkDir } from './prep.js';
+import { readFileSync } from 'node:fs';
+import { prepTraceSession, redactPreparedTrace, tracesWorkDir, unredactPreparedTrace } from './prep.js';
 import { parseSessionText } from './parse.js';
-import { redactExactText } from './redact.js';
 import { detectAgentFromPath, scanTraceSessions } from './scan.js';
 import { deleteTrace, resolveCollector, uploadTrace } from './upload.js';
-import type { TraceOutcome } from './types.js';
+import type { TraceOutcome, TraceUploadProgress } from './types.js';
+
+const TRACE_PROGRESS_PREFIX = 'OPENRIND_TRACE_PROGRESS:';
 
 const INSPECT_READ_BYTES = 2 * 1024 * 1024;
 const INSPECT_MAX_LINES = 400;
@@ -28,8 +30,9 @@ const USAGE = `Usage:
   openrind-shell traces prep <session-path> [--json]
   openrind-shell traces inspect <session-path> [--json]
   openrind-shell traces redact <cleaned-file> <exact-text> [--as KIND] [--json]
-  openrind-shell traces upload <cleaned-file> --title <t> [--notes <n>]
-                           [--outcome worked|partly|failed|unsure]
+  openrind-shell traces unredact <cleaned-file> <placeholder> [--json]
+  openrind-shell traces upload <cleaned-file> --title <t> [--project <name>] [--notes <n>]
+                           [--outcome worked|partly|failed|unknown]
                            [--publish] [--anonymous] [--yes] [--json]
   openrind-shell traces delete <id> [--yes] [--json]
   openrind-shell traces status [--json]
@@ -87,7 +90,7 @@ function fail(message: string): never {
   process.exit(1);
 }
 
-const OUTCOMES = new Set(['worked', 'partly', 'failed', 'unsure']);
+const OUTCOMES = new Set(['worked', 'partly', 'failed', 'unknown']);
 
 export async function main(argv: string[]): Promise<number> {
   const command = argv[0];
@@ -167,17 +170,20 @@ export async function main(argv: string[]): Promise<number> {
       const [file, exact] = positional;
       if (!file || exact === undefined) fail(`redact requires a cleaned file and exact text\n${USAGE}`);
       const kind = flagString(flags, 'as') || 'REDACTED';
-      const original = readFileSync(file, 'utf8');
-      const result = redactExactText(original, exact, kind.toUpperCase());
-      if (result.count === 0) {
-        fail(`text not found in ${file}`);
-      }
-      writeFileSync(file, result.text, { mode: 0o600 });
+      const result = redactPreparedTrace(file, exact, kind.toUpperCase());
       emit(
-        { file, placeholder: result.placeholder, count: result.count, kind: kind.toUpperCase() },
+        result,
         json,
         () => `replaced ${result.count} occurrence(s) with ${result.placeholder}`,
       );
+      return 0;
+    }
+
+    case 'unredact': {
+      const [file, placeholder] = positional;
+      if (!file || !placeholder) fail(`unredact requires a cleaned file and placeholder\n${USAGE}`);
+      const result = unredactPreparedTrace(file, placeholder);
+      emit(result, json, () => `restored ${result.count} occurrence(s) of ${result.placeholder}`);
       return 0;
     }
 
@@ -187,15 +193,21 @@ export async function main(argv: string[]): Promise<number> {
       if (flags.get('publish') === true && flags.get('yes') !== true) {
         fail('refusing to publish without --yes (traces become public domain)');
       }
-      const outcome = flagString(flags, 'outcome') || 'unsure';
+      const outcome = flagString(flags, 'outcome') || 'unknown';
       if (!OUTCOMES.has(outcome)) fail(`--outcome must be one of: ${[...OUTCOMES].join(', ')}`);
       const result = await uploadTrace({
         file,
         title: flagString(flags, 'title'),
+        project: flagString(flags, 'project') || undefined,
         notes: flagString(flags, 'notes') || undefined,
         outcome: outcome as TraceOutcome,
         publish: flags.get('publish') === true,
         anonymous: flags.get('anonymous') === true,
+        onProgress: flags.get('progress') === true
+          ? (progress: TraceUploadProgress) => {
+              process.stderr.write(`${TRACE_PROGRESS_PREFIX}${JSON.stringify(progress)}\n`);
+            }
+          : undefined,
       });
       emit(result, json, () => `${result.published ? 'published' : 'draft saved'}: ${result.url}`);
       return 0;

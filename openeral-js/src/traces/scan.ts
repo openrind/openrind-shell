@@ -24,7 +24,7 @@ import type {
   TraceSession,
 } from './types.js';
 
-export const DEFAULT_MAX_FILE_BYTES = 32 * 1024 * 1024;
+export const DEFAULT_MAX_FILE_BYTES = 256 * 1024 * 1024;
 const MAX_FILES_PER_ROOT = 5_000;
 const SUMMARY_READ_BYTES = 256 * 1024;
 

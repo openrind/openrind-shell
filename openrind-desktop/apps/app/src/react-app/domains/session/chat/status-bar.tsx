@@ -146,20 +146,20 @@ export function StatusBar(props: StatusBarProps) {
             type="button"
             className="flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs text-dls-secondary transition-colors hover:bg-dls-hover hover:text-dls-text"
             onClick={() => navigate("/traces")}
-            title="Discover, clean, and share agent sessions with the public trace dataset"
+            title="Clean and share agent sessions"
           >
             <UploadCloud className="h-3.5 w-3.5" />
-            <span>Share Traces</span>
+            <span>Share traces</span>
           </button>
 
           <button
             type="button"
-            className="flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs text-dls-secondary transition-colors hover:bg-red-500/10 hover:text-red-500"
+            className="flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs text-dls-secondary transition-colors hover:bg-dls-hover hover:text-dls-text"
             onClick={() => setDemonstrationOpen(true)}
-            title="Record a human desktop task demonstration for VLA/computer-use training"
+            title="Record a desktop task demonstration"
           >
-            <Monitor className="h-3.5 w-3.5 text-red-500" />
-            <span>Record Task</span>
+            <Monitor className="h-3.5 w-3.5" />
+            <span>Record task</span>
           </button>
 
           {props.showSettingsButton !== false ? (

@@ -1330,7 +1330,7 @@ async function bootRuntimeForSelectedWorkspace() {
   };
 }
 
-function ensureRuntimeBootstrap() {
+async function ensureRuntimeBootstrap() {
   if (!runtimeBootstrapPromise) {
     runtimeBootstrapPromise = bootRuntimeForSelectedWorkspace().catch(
       (error) => ({
@@ -1339,7 +1339,12 @@ function ensureRuntimeBootstrap() {
       }),
     );
   }
-  return runtimeBootstrapPromise;
+  const attempt = runtimeBootstrapPromise;
+  const result = await attempt;
+  if (result?.ok === false && runtimeBootstrapPromise === attempt) {
+    runtimeBootstrapPromise = null;
+  }
+  return result;
 }
 
 function normalizeWorkspaceEntry(input) {
@@ -1696,7 +1701,11 @@ function resolveOpenrindShellTracesCli() {
   return null;
 }
 
-async function runOpenrindShellTraces(args, { timeoutMs = 300_000 } = {}) {
+/**
+ * @param {string[]} args
+ * @param {{ timeoutMs?: number, onProgress?: (progress: any) => void }} [options]
+ */
+async function runOpenrindShellTraces(args, { timeoutMs = 300_000, onProgress } = {}) {
   const script = resolveOpenrindShellTracesCli();
   if (!script) {
     throw new Error(
@@ -1716,10 +1725,13 @@ async function runOpenrindShellTraces(args, { timeoutMs = 300_000 } = {}) {
   if (storedGateway && !env.HALOOP_COLLECTOR_URL && !env.OPENRIND_TRACES_COLLECTOR_URL) {
     env.HALOOP_GATEWAY_URL = storedGateway;
   }
-  const storedProducerToken =
-    (await openrindCredentials.getCredential("w8CaptureProducerToken").catch(() => null)) || "";
-  if (storedProducerToken && !env.OPENRIND_TRACES_TOKEN) {
-    env.OPENRIND_TRACES_TOKEN = storedProducerToken;
+  const storedAdminToken =
+    (await openrindCredentials.getCredential("w8AdminToken").catch(() => null)) ||
+    process.env.W8_ADMIN_TOKEN?.trim() ||
+    process.env.ADMIN_TOKEN?.trim() ||
+    "";
+  if (storedAdminToken && !env.OPENRIND_TRACES_TOKEN) {
+    env.OPENRIND_TRACES_TOKEN = storedAdminToken;
   }
 
   return await new Promise((resolvePromise, rejectPromise) => {
@@ -1732,15 +1744,29 @@ async function runOpenrindShellTraces(args, { timeoutMs = 300_000 } = {}) {
     });
     let stdout = "";
     let stderr = "";
-    const timer = setTimeout(() => {
+    let stderrBuffer = "";
+    const timer = timeoutMs > 0 ? setTimeout(() => {
       child.kill();
       rejectPromise(new Error(`traces ${args[0] ?? ""} timed out`));
-    }, timeoutMs);
+    }, timeoutMs) : null;
     child.stdout.on("data", (chunk) => {
       stdout += chunk;
     });
     child.stderr.on("data", (chunk) => {
-      stderr += chunk;
+      stderrBuffer += chunk;
+      const lines = stderrBuffer.split(/\r?\n/);
+      stderrBuffer = lines.pop() ?? "";
+      for (const line of lines) {
+        if (line.startsWith("OPENRIND_TRACE_PROGRESS:")) {
+          try {
+            onProgress?.(JSON.parse(line.slice("OPENRIND_TRACE_PROGRESS:".length)));
+          } catch {
+            // Ignore malformed progress and preserve the final process result.
+          }
+        } else {
+          stderr += `${line}\n`;
+        }
+      }
     });
     child.on("error", (err) => {
       clearTimeout(timer);
@@ -1748,6 +1774,7 @@ async function runOpenrindShellTraces(args, { timeoutMs = 300_000 } = {}) {
     });
     child.on("exit", (code) => {
       clearTimeout(timer);
+      if (stderrBuffer) stderr += stderrBuffer;
       if (code === 0) {
         resolvePromise(stdout);
       } else {
@@ -3842,6 +3869,19 @@ async function handleDesktopInvoke(event, command, ...args) {
       ]);
       return parseTracesJson(stdout, "redact");
     }
+    case "tracesUnredact": {
+      const opts = args[0] || {};
+      if (!opts.file || !opts.placeholder) {
+        throw new Error("tracesUnredact requires a cleaned file and placeholder");
+      }
+      const stdout = await runOpenrindShellTraces([
+        "unredact",
+        String(opts.file),
+        String(opts.placeholder),
+        "--json",
+      ]);
+      return parseTracesJson(stdout, "unredact");
+    }
     case "tracesUpload": {
       const opts = args[0] || {};
       if (!opts.file) throw new Error("tracesUpload requires a cleaned file");
@@ -3850,15 +3890,26 @@ async function handleDesktopInvoke(event, command, ...args) {
         String(opts.file),
         "--title",
         String(opts.title || "untitled trace"),
-        "--outcome",
-        String(opts.outcome || "unsure"),
         "--yes",
         "--json",
+        "--progress",
       ];
+      if (opts.outcome) cliArgs.push("--outcome", String(opts.outcome));
+      if (opts.project) cliArgs.push("--project", String(opts.project));
       if (opts.notes) cliArgs.push("--notes", String(opts.notes));
       if (opts.publish === true) cliArgs.push("--publish");
       if (opts.anonymous === true) cliArgs.push("--anonymous");
-      const stdout = await runOpenrindShellTraces(cliArgs, { timeoutMs: 180_000 });
+      const stdout = await runOpenrindShellTraces(cliArgs, {
+        timeoutMs: 0,
+        onProgress: (progress) => {
+          if (!event.sender.isDestroyed()) {
+            event.sender.send("openrind-traces:upload-progress", {
+              uploadId: String(opts.uploadId || ""),
+              ...progress,
+            });
+          }
+        },
+      });
       return parseTracesJson(stdout, "upload");
     }
     case "tracesDelete": {

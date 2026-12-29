@@ -39,6 +39,28 @@ function isOpenrindDesktopServerReady(info?: {
   );
 }
 
+type ElectronRuntimeBootstrapResult = {
+  ok?: boolean;
+  skipped?: boolean;
+  error?: string;
+  engine?: { baseUrl?: string | null };
+  openrindDesktopServer?: {
+    running?: boolean | null;
+    baseUrl?: string | null;
+    ownerToken?: string | null;
+    clientToken?: string | null;
+    port?: number | null;
+    remoteAccessEnabled?: boolean;
+  };
+};
+
+function isTransientRuntimeBootstrapError(message: string) {
+  const value = message.toLowerCase();
+  return ["fetch failed", "failed to fetch", "timed out", "timeout", "econnrefused", "connection"].some(
+    (part) => value.includes(part),
+  );
+}
+
 /**
  * On desktop (Tauri) startup:
  *   1) bootstrap the workspace list
@@ -103,24 +125,30 @@ export function useDesktopRuntimeBoot() {
         }
 
         if (isElectronRuntime()) {
-          setPhase("starting-engine", "Starting your workspace");
-          const boot = (await runtimeBootstrap().catch((error) => ({
+          let boot: ElectronRuntimeBootstrapResult = {
             ok: false,
-            error: error instanceof Error ? error.message : safeStringify(error),
-          }))) as {
-            ok?: boolean;
-            skipped?: boolean;
-            error?: string;
-            engine?: { baseUrl?: string | null };
-            openrindDesktopServer?: {
-              running?: boolean | null;
-              baseUrl?: string | null;
-              ownerToken?: string | null;
-              clientToken?: string | null;
-              port?: number | null;
-              remoteAccessEnabled?: boolean;
-            };
+            error: "Failed to start Openrind Desktop runtime",
           };
+          for (let attempt = 0; attempt < 3; attempt += 1) {
+            setPhase(
+              "starting-engine",
+              attempt === 0 ? "Starting your workspace" : "Retrying workspace startup",
+            );
+            if (attempt > 0) {
+              await new Promise((resolve) => window.setTimeout(resolve, 750 * attempt));
+            }
+            boot = (await runtimeBootstrap().catch((error) => ({
+              ok: false,
+              error: error instanceof Error ? error.message : safeStringify(error),
+            }))) as ElectronRuntimeBootstrapResult;
+            if (
+              boot.ok !== false ||
+              !isTransientRuntimeBootstrapError(boot.error ?? "") ||
+              attempt === 2
+            ) {
+              break;
+            }
+          }
 
           if (boot.ok === false) {
             setError(boot.error || "Failed to start Openrind Desktop runtime");

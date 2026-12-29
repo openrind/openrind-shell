@@ -68,6 +68,15 @@ contextBridge.exposeInMainWorld("__OPENRIND_DESKTOP_ELECTRON__", {
       ipcRenderer.removeListener("demonstration-status-change", handler);
     };
   },
+  traces: {
+    onUploadProgress(callback) {
+      const handler = (_event, data) => callback(data);
+      ipcRenderer.on("openrind-traces:upload-progress", handler);
+      return () => {
+        ipcRenderer.removeListener("openrind-traces:upload-progress", handler);
+      };
+    },
+  },
   migration: {
     readSnapshot() {
       return ipcRenderer.invoke("openrind-desktop:migration:read");

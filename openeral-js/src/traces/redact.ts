@@ -159,10 +159,25 @@ export interface ExactRedactionResult {
  * Replace one exact string everywhere with the next placeholder for the kind.
  * Used for manual redactions during review.
  */
-export function redactExactText(text: string, exact: string, kind: string): ExactRedactionResult {
+export function redactExactText(
+  text: string,
+  exact: string,
+  kind: string,
+  nextIndex?: number,
+): ExactRedactionResult {
   if (!exact) return { text, placeholder: `[${kind}_1]`, count: 0 };
-  const next = maxPlaceholderIndex(text, kind) + 1;
+  const next = nextIndex ?? maxPlaceholderIndex(text, kind) + 1;
   const placeholder = `[${kind}_${next}]`;
   const parts = text.split(exact);
   return { text: parts.join(placeholder), placeholder, count: parts.length - 1 };
+}
+
+/** Restore every occurrence of one placeholder using its local review mapping. */
+export function restoreRedactedText(
+  text: string,
+  placeholder: string,
+  original: string,
+): ExactRedactionResult {
+  const parts = text.split(placeholder);
+  return { text: parts.join(original), placeholder, count: parts.length - 1 };
 }

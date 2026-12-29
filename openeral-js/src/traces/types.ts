@@ -50,6 +50,8 @@ export interface TraceScanResult {
 export interface TracePrepReplacement {
   kind: string;
   placeholder: string;
+  /** Kept only in the local review state to support undo. */
+  original: string;
   count: number;
 }
 
@@ -67,6 +69,7 @@ export interface TracePrepResult {
   id: string;
   source: { agent: TraceAgent; path: string; folder: string };
   cleanedPath: string;
+  detailedPath: string;
   reviewPath: string;
   lineCount: number;
   counts: Record<string, number>;
@@ -75,12 +78,35 @@ export interface TracePrepResult {
   blocked: TracePrepBlocked[];
 }
 
-export type TraceOutcome = 'worked' | 'partly' | 'failed' | 'unsure';
+export type TraceOutcome = 'worked' | 'partly' | 'failed' | 'unknown';
+
+export type TraceReplayEvidence = 'verified-reconstruction' | 'insufficient-evidence' | 'not-available';
+
+export type TraceUploadProgressPhase = 'shared' | 'preparing' | 'spans' | 'complete';
+
+export interface TraceUploadProgress {
+  phase: TraceUploadProgressPhase;
+  uploadedSpans: number;
+  totalSpans: number;
+  uploadedBytes: number;
+  totalBytes: number;
+  attempt?: number;
+}
 
 export interface TraceUploadResult {
   id: string;
   url: string;
   published: boolean;
+  sessionCapture?: 'complete';
+  replayEvidence?: TraceReplayEvidence;
+  replayEligible?: boolean;
+  replayReasons?: string[];
+  /** Number of HALO spans written or confirmed as idempotent duplicates. */
+  spanCount?: number;
+  /** Present when Cockpit confirms the public HALO session span. */
+  project?: string;
+  /** The shared trace exists, but its Cockpit project capture failed. */
+  projectError?: string;
 }
 
 export interface TraceInspectLine {

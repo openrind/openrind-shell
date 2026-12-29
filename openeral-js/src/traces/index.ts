@@ -6,6 +6,7 @@ export {
 export {
   redactText,
   redactExactText,
+  restoreRedactedText,
   maxPlaceholderIndex,
   escapeRegExp,
   REDACTION_RULES,
@@ -25,13 +26,22 @@ export {
 } from './scan.js';
 export {
   prepTraceSession,
+  recordManualRedaction,
+  redactPreparedTrace,
+  unredactPreparedTrace,
+  detailedTracePath,
   tracesWorkDir,
   TRACE_FORMAT,
   type PrepOptions,
 } from './prep.js';
 export {
+  buildHaloSessionSpans,
+  type HaloSessionInput,
+} from './haloop.js';
+export {
   resolveCollector,
   requireCollector,
+  normalizeTraceProjectName,
   uploadTrace,
   deleteTrace,
   type CollectorResolution,

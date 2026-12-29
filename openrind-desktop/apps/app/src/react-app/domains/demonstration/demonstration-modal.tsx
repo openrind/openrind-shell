@@ -1,13 +1,51 @@
 /** @jsxImportSource react */
 import { useState } from "react";
-import { Monitor, Play, ShieldAlert, X } from "lucide-react";
+import { Loader2, Monitor, Play, X } from "lucide-react";
 import { Button } from "../../design-system/button";
+import { TextInput } from "../../design-system/text-input";
 
 export type DemonstrationModalProps = {
   isOpen: boolean;
   onClose: () => void;
   onStart: (opts: { taskTitle: string; scrubPii: boolean; captureIntervalMs: number; trainingConsent: boolean }) => Promise<void>;
 };
+
+function PreferenceToggle({
+  label,
+  description,
+  checked,
+  onChange,
+}: {
+  label: string;
+  description: string;
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-5 py-3">
+      <div className="min-w-0">
+        <div className="text-[13px] font-medium text-dls-text">{label}</div>
+        <div className="mt-0.5 text-xs leading-5 text-dls-secondary">{description}</div>
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        aria-label={label}
+        onClick={() => onChange(!checked)}
+        className={`relative h-6 w-11 shrink-0 rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-[rgba(var(--dls-accent-rgb),0.2)] ${
+          checked ? "bg-dls-accent" : "bg-gray-6"
+        }`}
+      >
+        <span
+          className={`absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-white shadow-sm transition-transform ${
+            checked ? "translate-x-5" : "translate-x-0"
+          }`}
+        />
+      </button>
+    </div>
+  );
+}
 
 export function DemonstrationModal({ isOpen, onClose, onStart }: DemonstrationModalProps) {
   const [taskTitle, setTaskTitle] = useState("");
@@ -19,10 +57,10 @@ export function DemonstrationModal({ isOpen, onClose, onStart }: DemonstrationMo
 
   if (!isOpen) return null;
 
-  const handleStart = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleStart = async (event: React.FormEvent) => {
+    event.preventDefault();
     if (!taskTitle.trim()) {
-      setError("Please enter a task title.");
+      setError("Enter a task title.");
       return;
     }
     setError(null);
@@ -43,132 +81,97 @@ export function DemonstrationModal({ isOpen, onClose, onStart }: DemonstrationMo
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-md p-4 animate-in fade-in duration-200">
-      <div className="relative w-full max-w-md rounded-2xl border border-dls-border bg-dls-surface p-6 shadow-2xl space-y-6">
-        {/* Header */}
-        <div className="flex items-start justify-between">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-gray-1/70 p-4 backdrop-blur-sm">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="record-task-title"
+        className="w-full max-w-lg overflow-hidden rounded-2xl border border-gray-6/70 bg-gray-2 shadow-2xl"
+      >
+        <div className="flex items-start justify-between gap-4 border-b border-dls-border px-5 py-4">
           <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-red-500/10 text-red-500">
-              <Monitor className="h-5 w-5" />
-            </div>
+            <Monitor className="h-5 w-5 shrink-0 text-dls-secondary" />
             <div>
-              <h2 className="text-base font-semibold text-dls-text">Record Task Demonstration</h2>
-              <p className="text-xs text-dls-secondary mt-0.5">
-                Capture desktop workflows for VLA dataset generation
-              </p>
+              <h2 id="record-task-title" className="text-base font-semibold text-dls-text">Record a task</h2>
+              <p className="mt-0.5 text-xs text-dls-secondary">Capture your screen and actions as a task demonstration.</p>
             </div>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1 text-dls-secondary transition-colors hover:bg-dls-hover hover:text-dls-text"
+            disabled={loading}
+            aria-label="Close recording setup"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-dls-secondary transition-colors hover:bg-dls-hover hover:text-dls-text disabled:opacity-50"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <form onSubmit={handleStart} className="space-y-5">
-          {/* Title Input */}
-          <div className="space-y-1.5">
-            <label className="block text-xs font-medium text-dls-text">
-              Task Instruction
-            </label>
-            <input
+        <form onSubmit={handleStart}>
+          <div className="space-y-5 px-5 py-5">
+            <TextInput
+              label="Task title"
               type="text"
               required
+              autoFocus
               value={taskTitle}
-              onChange={(e) => setTaskTitle(e.target.value)}
-              placeholder="e.g. Invoice entry in Excel & email dispatch"
-              className="w-full rounded-xl border border-dls-border bg-dls-background px-3.5 py-2.5 text-xs text-dls-text placeholder:text-dls-secondary/60 focus:border-dls-secondary/50 focus:outline-none transition-colors"
+              onChange={(event) => setTaskTitle(event.target.value)}
+              placeholder="What are you going to do?"
             />
-          </div>
 
-          {/* Preferences Box */}
-          <div className="rounded-xl border border-dls-border bg-dls-background/50 p-4 space-y-3.5 text-xs">
-            <div className="flex items-center justify-between">
-              <div>
-                <span className="font-medium text-dls-text block">Auto-Scrub PII & Secrets</span>
-                <span className="text-[11px] text-dls-secondary block mt-0.5">
-                  Redacts API keys, tokens & emails
-                </span>
-              </div>
-              <input
-                type="checkbox"
+            <div className="divide-y divide-dls-border border-y border-dls-border">
+              <PreferenceToggle
+                label="Remove private information"
+                description="Redact API keys, tokens, and email addresses."
                 checked={scrubPii}
-                onChange={(e) => setScrubPii(e.target.checked)}
-                className="h-4 w-4 rounded border-dls-border accent-red-500 cursor-pointer"
+                onChange={setScrubPii}
               />
-            </div>
-
-            <div className="flex items-center justify-between border-t border-dls-border/40 pt-3">
-              <div>
-                <span className="font-medium text-dls-text block">Allow Use for Model Training</span>
-                <span className="text-[11px] text-dls-secondary block mt-0.5">
-                  Off records a training opt-out for this session
-                </span>
-              </div>
-              <input
-                type="checkbox"
+              <PreferenceToggle
+                label="Allow use for model training"
+                description="Leave off to record a training opt-out for this session."
                 checked={trainingConsent}
-                onChange={(e) => setTrainingConsent(e.target.checked)}
-                className="h-4 w-4 rounded border-dls-border accent-red-500 cursor-pointer"
+                onChange={setTrainingConsent}
               />
             </div>
 
-            <div className="flex items-center justify-between border-t border-dls-border/40 pt-3">
+            <div className="flex items-center justify-between gap-4">
               <div>
-                <span className="font-medium text-dls-text block">Snapshot Frequency</span>
-                <span className="text-[11px] text-dls-secondary block mt-0.5">
-                  Skipping duplicate static frames
-                </span>
+                <label htmlFor="record-interval" className="text-[13px] font-medium text-dls-text">Snapshot interval</label>
+                <p className="mt-0.5 text-xs text-dls-secondary">Duplicate static frames are skipped.</p>
               </div>
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-2">
                 <input
+                  id="record-interval"
                   type="number"
                   step="0.5"
                   min="0.5"
                   max="5"
                   value={intervalSec}
-                  onChange={(e) => setIntervalSec(e.target.value)}
-                  className="w-14 rounded-lg border border-dls-border bg-dls-background px-2 py-1 text-center font-mono text-xs text-dls-text focus:outline-none"
+                  onChange={(event) => setIntervalSec(event.target.value)}
+                  className="h-9 w-20 rounded-lg border border-dls-border bg-dls-surface px-2 text-center font-mono text-xs text-dls-text focus:outline-none focus:ring-2 focus:ring-[rgba(var(--dls-accent-rgb),0.2)]"
                 />
-                <span className="text-dls-secondary text-[11px]">sec</span>
+                <span className="text-xs text-dls-secondary">seconds</span>
               </div>
             </div>
-          </div>
 
-          {/* Info Banner */}
-          <div className="rounded-xl bg-amber-500/10 p-3 flex gap-2.5 items-start">
-            <ShieldAlert className="h-4 w-4 text-amber-500 shrink-0 mt-0.5" />
-            <p className="text-[11px] leading-relaxed text-amber-500/90">
-              Openrind Desktop will minimize to your taskbar during capture. Use the protected floating widget to Pause or Finish.
+            <p className="text-xs leading-5 text-dls-secondary">
+              The app minimizes during capture. Use the floating controls to pause or finish.
             </p>
+
+            {error ? (
+              <div role="alert" className="rounded-xl border border-red-7/30 bg-red-1/40 px-3 py-2 text-xs text-red-11">
+                {error}
+              </div>
+            ) : null}
           </div>
 
-          {error && (
-            <div className="rounded-lg bg-red-500/10 p-2.5 text-xs text-red-500 font-medium">
-              {error}
-            </div>
-          )}
-
-          {/* Action Buttons */}
-          <div className="flex items-center justify-end gap-2 pt-1">
-            <Button
-              type="button"
-              variant="ghost"
-              onClick={onClose}
-              disabled={loading}
-              className="text-xs"
-            >
+          <div className="flex items-center justify-end gap-2 border-t border-dls-border bg-dls-hover/20 px-5 py-4">
+            <Button type="button" variant="ghost" onClick={onClose} disabled={loading}>
               Cancel
             </Button>
-            <Button
-              type="submit"
-              disabled={loading}
-              className="bg-red-600 hover:bg-red-700 text-white flex items-center gap-2 text-xs font-medium px-4 py-2"
-            >
-              <Play className="h-3.5 w-3.5 fill-current" />
-              {loading ? "Starting..." : "Start Demonstration"}
+            <Button type="submit" disabled={loading}>
+              {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
+              {loading ? "Starting…" : "Start recording"}
             </Button>
           </div>
         </form>

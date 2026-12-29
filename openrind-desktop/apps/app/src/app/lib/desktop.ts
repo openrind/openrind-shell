@@ -17,6 +17,17 @@ declare global {
       onMenuAction?: (
         callback: (payload: { action: string }) => void,
       ) => () => void;
+      traces?: {
+        onUploadProgress?: (callback: (data: {
+          uploadId: string;
+          phase: "shared" | "preparing" | "spans" | "complete";
+          uploadedSpans: number;
+          totalSpans: number;
+          uploadedBytes: number;
+          totalBytes: number;
+          attempt?: number;
+        }) => void) => () => void;
+      };
       migration?: {
         readSnapshot?: () => Promise<unknown>;
         ackSnapshot?: () => Promise<{ ok: boolean; moved: boolean }>;
