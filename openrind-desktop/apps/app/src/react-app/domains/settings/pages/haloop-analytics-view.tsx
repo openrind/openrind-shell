@@ -87,6 +87,8 @@ export type HaloopAnalyticsViewProps = {
   collectorUrl?: string;
   status?: any;
   onRefreshRuntime?: () => Promise<void>;
+  onSetCredential?: (key: "haloopCollectorUrl", value: string) => Promise<void>;
+  onClearCredential?: (key: "haloopCollectorUrl") => Promise<void>;
 };
 
 function formatSeconds(sec?: number): string {
@@ -117,6 +119,23 @@ export function HaloopAnalyticsView(props: HaloopAnalyticsViewProps) {
   });
   const [editingCollector, setEditingCollector] = useState(false);
   const [collectorInput, setCollectorInput] = useState(collectorUrl);
+
+  useEffect(() => {
+    if (collectorUrl || typeof window === "undefined") return;
+    const bridge = (window as any).__OPENRIND_DESKTOP_ELECTRON__;
+    if (!bridge?.invokeDesktop) return;
+    let active = true;
+    bridge.invokeDesktop("openrindGetHaloopCollectorUrl")
+      .then((stored: unknown) => {
+        const value = typeof stored === "string" ? stored.trim().replace(/\/+$/, "") : "";
+        if (active && value) {
+          setCollectorUrl(value);
+          setCollectorInput(value);
+        }
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [collectorUrl]);
 
   const [stats, setStats] = useState<CollectorStats | null>(null);
   const [traces, setTraces] = useState<TraceSpan[]>([]);
@@ -167,11 +186,7 @@ export function HaloopAnalyticsView(props: HaloopAnalyticsViewProps) {
       }
       const bridge = (window as any).__OPENRIND_DESKTOP_ELECTRON__;
       if (bridge?.invokeDesktop) {
-        try {
-          return await bridge.invokeDesktop("openrindFetchCollector", path, collectorUrl);
-        } catch (err) {
-          console.warn("[HaloopAnalyticsView] invokeDesktop fallback to direct fetch:", err);
-        }
+        return await bridge.invokeDesktop("openrindFetchCollector", path, collectorUrl);
       }
       const fullUrl = `${collectorUrl}${path.startsWith("/") ? "" : "/"}${path}`;
       const res = await fetch(fullUrl, { signal: AbortSignal.timeout(60000) });
@@ -256,43 +271,45 @@ export function HaloopAnalyticsView(props: HaloopAnalyticsViewProps) {
     void fetchData(selectedProject);
   }, [fetchData, selectedProject]);
 
-  const handleSaveCollectorUrl = () => {
+  const handleSaveCollectorUrl = async () => {
     const trimmed = collectorInput.trim().replace(/\/+$/, "");
-    if (!trimmed) {
-      setCollectorUrl("");
+    try {
+      if (trimmed) new URL(trimmed);
+      if (trimmed) {
+        await props.onSetCredential?.("haloopCollectorUrl", trimmed);
+      } else {
+        await props.onClearCredential?.("haloopCollectorUrl");
+      }
+      setCollectorUrl(trimmed);
+      setCollectorInput(trimmed);
+      if (typeof window !== "undefined") {
+        try {
+          if (trimmed) window.localStorage.setItem("openrind_haloop_collector_url", trimmed);
+          else window.localStorage.removeItem("openrind_haloop_collector_url");
+        } catch {}
+      }
+      setError(null);
+      setEditingCollector(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleResetCollectorUrl = async () => {
+    try {
+      await props.onClearCredential?.("haloopCollectorUrl");
+      const fallback = (props.collectorUrl || "").replace(/\/+$/, "");
+      setCollectorUrl(fallback);
+      setCollectorInput(fallback);
       if (typeof window !== "undefined") {
         try {
           window.localStorage.removeItem("openrind_haloop_collector_url");
         } catch {}
       }
       setEditingCollector(false);
-      return;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     }
-    try {
-      new URL(trimmed);
-    } catch {
-      setError("Invalid Collector URL (e.g. http://<host>:8788)");
-      return;
-    }
-    setCollectorUrl(trimmed);
-    if (typeof window !== "undefined") {
-      try {
-        window.localStorage.setItem("openrind_haloop_collector_url", trimmed);
-      } catch {}
-    }
-    setEditingCollector(false);
-  };
-
-  const handleResetCollectorUrl = () => {
-    const fallback = (props.collectorUrl || "").replace(/\/+$/, "");
-    setCollectorUrl(fallback);
-    setCollectorInput(fallback);
-    if (typeof window !== "undefined") {
-      try {
-        window.localStorage.removeItem("openrind_haloop_collector_url");
-      } catch {}
-    }
-    setEditingCollector(false);
   };
 
   // Filtered projects for the search dropdown
@@ -519,14 +536,14 @@ export function HaloopAnalyticsView(props: HaloopAnalyticsViewProps) {
               <Button
                 variant="primary"
                 className="h-8 rounded-xl px-3.5 text-xs"
-                onClick={handleSaveCollectorUrl}
+                onClick={() => void handleSaveCollectorUrl()}
               >
                 Save
               </Button>
               <Button
                 variant="outline"
                 className="h-8 rounded-xl px-3 text-xs"
-                onClick={handleResetCollectorUrl}
+                onClick={() => void handleResetCollectorUrl()}
               >
                 Clear
               </Button>

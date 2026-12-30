@@ -53,7 +53,7 @@ export async function prepareEffectiveFusePolicyPath(customGatewayUrl, customCol
     try {
       const u = new URL(raw);
       const host = u.hostname;
-      const port = Number(u.port || (u.protocol === "https:" ? 443 : 8787));
+      const port = Number(u.port || (u.protocol === "https:" ? 443 : 80));
       if (host && host !== "127.0.0.1" && host !== "localhost" && host !== "host.openshell.internal") {
         newEndpoints.push({ host, port });
       }
@@ -85,19 +85,6 @@ export async function prepareEffectiveFusePolicyPath(customGatewayUrl, customCol
           - allow: { method: POST, path: "/chat/completions" }
           - allow: { method: POST, path: "/v1/responses" }
           - allow: { method: GET, path: "/v1/models" }
-          - allow: { method: GET, path: "/health" }
-          - allow: { method: GET, path: "/healthz" }
-          - allow: { method: POST, path: "/**" }
-          - allow: { method: GET, path: "/**" }
-      - host: ${host}
-        port: ${port + 1}
-        protocol: rest
-        enforcement: enforce
-        rules:
-          - allow: { method: POST, path: "/v1/messages" }
-          - allow: { method: POST, path: "/v1/messages/count_tokens" }
-          - allow: { method: POST, path: "/v1/chat/completions" }
-          - allow: { method: POST, path: "/chat/completions" }
           - allow: { method: GET, path: "/health" }
           - allow: { method: GET, path: "/healthz" }
           - allow: { method: POST, path: "/**" }
@@ -300,13 +287,14 @@ binaries: [/usr/bin/claude, /usr/local/bin/claude, /usr/local/bin/claude-real, /
 export async function ensureHaloopProfileImported() {
   const profilePath = "/home/banker/.local/state/openrind-desktop/fuse-gateway/haloop-anthropic.yaml";
   const storedGateway = (await getCredential("haloopGatewayUrl").catch(() => null)) || process.env.HALOOP_GATEWAY_URL?.trim();
+  const storedCollector = (await getCredential("haloopCollectorUrl").catch(() => null)) || process.env.HALOOP_COLLECTOR_URL?.trim() || process.env.W8_COLLECTOR_URL?.trim();
   let dynamicEndpoints = "";
-  if (storedGateway) {
+  for (const endpoint of [storedGateway, storedCollector].filter(Boolean)) {
     try {
-      const u = new URL(storedGateway);
+      const u = new URL(endpoint);
       const host = u.hostname;
-      const port = Number(u.port || (u.protocol === "https:" ? 443 : 8787));
-      dynamicEndpoints = `
+      const port = Number(u.port || (u.protocol === "https:" ? 443 : 80));
+      dynamicEndpoints += `
   - host: ${host}
     port: ${port}
     protocol: rest
@@ -318,17 +306,6 @@ export async function ensureHaloopProfileImported() {
       - allow: { method: POST, path: "/chat/completions" }
       - allow: { method: POST, path: "/v1/responses" }
       - allow: { method: GET, path: "/v1/models" }
-      - allow: { method: GET, path: "/health" }
-      - allow: { method: GET, path: "/healthz" }
-  - host: ${host}
-    port: ${port + 1}
-    protocol: rest
-    enforcement: enforce
-    rules:
-      - allow: { method: POST, path: "/v1/messages" }
-      - allow: { method: POST, path: "/v1/messages/count_tokens" }
-      - allow: { method: POST, path: "/v1/chat/completions" }
-      - allow: { method: POST, path: "/chat/completions" }
       - allow: { method: GET, path: "/health" }
       - allow: { method: GET, path: "/healthz" }
 `;
@@ -1554,7 +1531,7 @@ export async function updateSandboxPolicyForGateway(sandboxName, gatewayUrl, col
     try {
       const u = new URL(rawUrl);
       const host = u.hostname;
-      const port = Number(u.port || (u.protocol === "https:" ? 443 : 8787));
+      const port = Number(u.port || (u.protocol === "https:" ? 443 : 80));
       if (host && host !== "127.0.0.1" && host !== "localhost" && host !== "host.openshell.internal") {
         await runFuseOpenShell([
           "policy", "update", sandboxName,

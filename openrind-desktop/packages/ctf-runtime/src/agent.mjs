@@ -437,8 +437,8 @@ async function submit({ endpoint, token, runId, flag }) {
 // this file because the live OpenShell e2e uploads agent.mjs standalone.
 //
 // Configuration (env): collector URL from OPENRIND_CTF_COLLECTOR_URL /
-// HALOOP_COLLECTOR_URL / W8_COLLECTOR_URL, or derived from HALOOP_GATEWAY_URL
-// (port 8788); producer token from W8_CAPTURE_PRODUCER_TOKEN /
+// HALOOP_COLLECTOR_URL / W8_COLLECTOR_URL; producer token from
+// W8_CAPTURE_PRODUCER_TOKEN /
 // HALOOP_CAPTURE_TOKEN / ADMIN_TOKEN; project from OPENRIND_CTF_PROJECT /
 // OPENRIND_CAPTURE_PROJECT, else the per-run `<ctf-name-date-time>` folder.
 
@@ -448,28 +448,22 @@ const MAX_INLINE_ARTIFACT_BYTES = 1024 * 1024;
 const SPAN_BATCH_SIZE = 50;
 
 function captureConfig(env = process.env, runName = null) {
-  let collectorUrl = (env.OPENRIND_CTF_COLLECTOR_URL || env.HALOOP_COLLECTOR_URL || env.W8_COLLECTOR_URL || '')
+  const collectorUrl = (env.OPENRIND_CTF_COLLECTOR_URL || env.HALOOP_COLLECTOR_URL || env.W8_COLLECTOR_URL || '')
     .trim().replace(/\/+$/, '');
-  if (!collectorUrl) {
-    const gateway = (env.HALOOP_GATEWAY_URL || env.W8_GATEWAY_URL || env.HALOOP_UPSTREAM_URL || '').trim();
-    if (gateway) {
-      try {
-        const u = new URL(gateway);
-        if (!u.port || u.port === '80' || u.port === '443' || u.port === '8787') u.port = '8788';
-        u.pathname = ''; u.search = ''; u.hash = '';
-        collectorUrl = u.origin;
-      } catch {}
-    }
-  }
   const token = (env.W8_CAPTURE_PRODUCER_TOKEN || env.HALOOP_CAPTURE_TOKEN || env.ADMIN_TOKEN || '').trim();
+  const collectorToken = (env.W8_COLLECTOR_TOKEN || '').trim();
   const project = (env.OPENRIND_CTF_PROJECT || env.OPENRIND_CAPTURE_PROJECT || runName || 'openrind-ctf').trim();
-  return { collectorUrl, token, project, enabled: Boolean(collectorUrl && token) };
+  return { collectorUrl, token, collectorToken, project, enabled: Boolean(collectorUrl && token) };
 }
 
-async function postCaptureJson(url, body, token) {
+async function postCaptureJson(url, body, token, collectorToken = '') {
   const res = await fetch(url, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+    headers: {
+      'content-type': 'application/json',
+      authorization: `Bearer ${token}`,
+      ...(collectorToken ? { 'X-W8-Haloop-Collector-Token': collectorToken } : {}),
+    },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(15_000),
   });
@@ -718,7 +712,7 @@ async function emitRunEvidence({ cfg, task, runId, runName, sessionId, trajector
         sha256,
         content: raw.toString('base64'),
         content_type: item.contentType,
-      }, cfg.token);
+      }, cfg.token, cfg.collectorToken);
       artifactsUploaded += 1;
       uploaded.push({ ...item, raw, sha256, url: `${cfg.collectorUrl}/artifacts/${encodeURIComponent(item.artifactId)}` });
     } catch (error) {
@@ -742,7 +736,7 @@ async function emitRunEvidence({ cfg, task, runId, runName, sessionId, trajector
   let spansWritten = 0;
   for (let offset = 0; offset < spans.length; offset += SPAN_BATCH_SIZE) {
     try {
-      const res = await postCaptureJson(`${cfg.collectorUrl}/spans`, spans.slice(offset, offset + SPAN_BATCH_SIZE), cfg.token);
+      const res = await postCaptureJson(`${cfg.collectorUrl}/spans`, spans.slice(offset, offset + SPAN_BATCH_SIZE), cfg.token, cfg.collectorToken);
       const body = await res.json().catch(() => ({}));
       spansWritten += Number(body.written || 0) + Number(body.duplicates || 0);
       if (Array.isArray(body.errors) && body.errors.length > 0) {
@@ -816,7 +810,7 @@ async function emitRunEvidence({ cfg, task, runId, runName, sessionId, trajector
         occurred_at: new Date().toISOString(),
         producer_version: CAPTURE_PRODUCER_VERSION,
         data: event.data,
-      }, cfg.token);
+      }, cfg.token, cfg.collectorToken);
     } catch (error) {
       problems.push(`event ${event.data.type} failed: ${error.message}`);
       console.error(`[CTF evidence] event ${event.data.type} (${event.eventId}) failed: ${error.message}`);

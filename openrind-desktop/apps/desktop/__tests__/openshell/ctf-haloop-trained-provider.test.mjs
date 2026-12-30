@@ -53,6 +53,7 @@ test("tinkerApiKey is no longer a client credential and haloop-trained uses Halo
   await assert.rejects(() => setCredential("tinkerApiKey", "tml-should-not-be-accepted"), /Unknown Openrind Shell credential key/);
 
   await setCredential("haloopGatewayUrl", "http://127.0.0.1:18787");
+  await setCredential("haloopCollectorUrl", "http://127.0.0.1:18888");
   await setCredential("w8AdminToken", "w8-admin-secret");
   process.env.W8_CAPTURE_PRODUCER_TOKEN = "producer-token-must-not-be-used-for-admin-api";
 
@@ -60,7 +61,7 @@ test("tinkerApiKey is no longer a client credential and haloop-trained uses Halo
   assert.equal(info.provider, "haloop-trained");
   assert.equal(info.isHaloopTrained, true);
   assert.equal(info.isAnthropic, false);
-  assert.equal(info.baseUrl, "http://127.0.0.1:18787");
+  assert.equal(info.baseUrl, "http://127.0.0.1:18888");
   assert.equal(info.apiKey, "w8-admin-secret");
 });
 

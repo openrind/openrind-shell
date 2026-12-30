@@ -14,8 +14,8 @@
  * crash a CTF run.
  *
  * Configuration (env, first match wins):
- *   collector URL: OPENRIND_CTF_COLLECTOR_URL, HALOOP_COLLECTOR_URL,
- *     W8_COLLECTOR_URL, or derived from HALOOP_GATEWAY_URL (port 8788)
+ *   collector URL: overrides.collectorUrl, OPENRIND_CTF_COLLECTOR_URL,
+ *     HALOOP_COLLECTOR_URL, or W8_COLLECTOR_URL; never derived from the gateway
  *   producer token: W8_CAPTURE_PRODUCER_TOKEN, HALOOP_CAPTURE_TOKEN,
  *     overrides.producerToken, overrides.adminToken, ADMIN_TOKEN
  *   project: OPENRIND_CTF_PROJECT, OPENRIND_CAPTURE_PROJECT, overrides.project
@@ -52,34 +52,13 @@ function sanitizeIdentifier(value, fallback) {
 }
 
 export function resolveCtfCaptureConfig(env = process.env, overrides = {}) {
-  let collectorUrl = (
+  const collectorUrl = String(
+    overrides.collectorUrl ||
     env.OPENRIND_CTF_COLLECTOR_URL ||
     env.HALOOP_COLLECTOR_URL ||
     env.W8_COLLECTOR_URL ||
-    ""
+    "",
   ).trim().replace(/\/+$/, "");
-
-  if (!collectorUrl) {
-    const gateway = (
-      overrides.gatewayUrl ||
-      env.HALOOP_GATEWAY_URL ||
-      env.W8_GATEWAY_URL ||
-      env.HALOOP_UPSTREAM_URL ||
-      ""
-    ).trim();
-    if (gateway) {
-      try {
-        const u = new URL(gateway);
-        if (!u.port || u.port === "80" || u.port === "443" || u.port === "8787") {
-          u.port = "8788";
-        }
-        u.pathname = "";
-        u.search = "";
-        u.hash = "";
-        collectorUrl = u.origin;
-      } catch {}
-    }
-  }
 
   const token = (
     env.W8_CAPTURE_PRODUCER_TOKEN ||
@@ -89,6 +68,7 @@ export function resolveCtfCaptureConfig(env = process.env, overrides = {}) {
     env.ADMIN_TOKEN ||
     ""
   ).trim();
+  const collectorToken = String(overrides.collectorToken || env.W8_COLLECTOR_TOKEN || "").trim();
   const project = (
     env.OPENRIND_CTF_PROJECT ||
     env.OPENRIND_CAPTURE_PROJECT ||
@@ -96,7 +76,7 @@ export function resolveCtfCaptureConfig(env = process.env, overrides = {}) {
     "openrind-ctf"
   ).trim();
 
-  return { collectorUrl, token, project, enabled: Boolean(collectorUrl && token) };
+  return { collectorUrl, token, collectorToken, project, enabled: Boolean(collectorUrl && token) };
 }
 
 async function postJson(url, body, headers = {}) {
@@ -461,7 +441,10 @@ export async function emitCtfRunEvidence({
     return { emitted: false, project: config?.project || null, spansWritten: 0, artifactsUploaded: 0, problems };
   }
 
-  const auth = { authorization: `Bearer ${config.token}` };
+  const auth = {
+    authorization: `Bearer ${config.token}`,
+    ...(config.collectorToken ? { "X-W8-Haloop-Collector-Token": config.collectorToken } : {}),
+  };
   const taskId = sanitizeIdentifier(task?.id, "ctf-task");
   const attemptId = sanitizeIdentifier(runName || runId, `run-${Date.now()}`);
   const accepted = Boolean(solved ?? trajectory?.judge?.accepted);

@@ -264,3 +264,26 @@ test("emitCtfRunEvidence outcome.observed only cites inline-recorded artifacts w
     server.close();
   }
 });
+
+
+test("collector config uses explicit URLs and never derives a port from the gateway", () => {
+  const gatewayOnly = resolveCtfCaptureConfig({
+    HALOOP_GATEWAY_URL: "http://136.112.93.84:8787",
+  }, { adminToken: "test-token" });
+  assert.equal(gatewayOnly.collectorUrl, "");
+  assert.equal(gatewayOnly.enabled, false);
+
+  const sameHost = resolveCtfCaptureConfig({
+    HALOOP_GATEWAY_URL: "http://136.112.93.84:8787",
+    HALOOP_COLLECTOR_URL: "http://136.112.93.84:8788/",
+  }, { adminToken: "test-token" });
+  assert.equal(sameHost.collectorUrl, "http://136.112.93.84:8788");
+
+  const railway = resolveCtfCaptureConfig({
+    HALOOP_GATEWAY_URL: "https://gateway-production.example.com",
+    W8_COLLECTOR_URL: "https://collector-production.example.com/",
+    W8_COLLECTOR_TOKEN: "collector-token",
+  }, { adminToken: "test-token" });
+  assert.equal(railway.collectorUrl, "https://collector-production.example.com");
+  assert.equal(railway.collectorToken, "collector-token");
+});

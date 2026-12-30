@@ -16,6 +16,7 @@ import {
   unredactPreparedTrace,
   buildHaloSessionSpans,
   DEFAULT_MAX_FILE_BYTES,
+  resolveCollector,
   uploadTrace,
   deleteTrace,
 } from './index.js';
@@ -767,5 +768,29 @@ describe('deleteTrace', () => {
     expect(result.deleted).toBe(true);
     expect(calls[0].method).toBe('DELETE');
     expect(calls[0].url).toBe('http://collector.example/traces/t1');
+  });
+});
+
+
+describe('collector resolution', () => {
+  it('uses only explicit collector URLs without rewriting the gateway port', () => {
+    expect(resolveCollector({ HALOOP_GATEWAY_URL: 'http://136.112.93.84:8787' })).toEqual({
+      baseUrl: null,
+      source: null,
+    });
+    expect(resolveCollector({
+      HALOOP_GATEWAY_URL: 'http://136.112.93.84:8787',
+      HALOOP_COLLECTOR_URL: 'http://136.112.93.84:8788/',
+    })).toEqual({
+      baseUrl: 'http://136.112.93.84:8788',
+      source: 'HALOOP_COLLECTOR_URL',
+    });
+    expect(resolveCollector({
+      HALOOP_GATEWAY_URL: 'https://gateway-production.example.com',
+      W8_COLLECTOR_URL: 'https://collector-production.example.com/',
+    })).toEqual({
+      baseUrl: 'https://collector-production.example.com',
+      source: 'W8_COLLECTOR_URL',
+    });
   });
 });

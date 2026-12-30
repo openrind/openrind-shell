@@ -816,13 +816,15 @@ function openOpenrindShellPtySession(opts) {
       let upstreamKey = "";
       try { upstreamKey = await openrindShell.requiredHaloopUpstreamApiKey(); } catch {}
       upstreamKey = (upstreamKey || process.env.ANTHROPIC_API_KEY || "").trim();
-      const [anthropicApiKey, openRouterApiKey, codexApiKey, openaiApiKey, haloopGatewayUrl, w8AdminToken] = await Promise.all([
+      const [anthropicApiKey, openRouterApiKey, codexApiKey, openaiApiKey, haloopGatewayUrl, haloopCollectorUrl, w8AdminToken, w8CollectorToken] = await Promise.all([
         openrindCredentials.getCredential("anthropicApiKey").catch(() => null),
         openrindCredentials.getCredential("openRouterApiKey").catch(() => null),
         openrindCredentials.getCredential("codexApiKey").catch(() => null),
         openrindCredentials.getCredential("openaiApiKey").catch(() => null),
         openrindCredentials.getCredential("haloopGatewayUrl").catch(() => null),
+        openrindCredentials.getCredential("haloopCollectorUrl").catch(() => null),
         openrindCredentials.getCredential("w8AdminToken").catch(() => null),
+        openrindCredentials.getCredential("w8CollectorToken").catch(() => null),
       ]);
       const keyBundle = {
         anthropicApiKey: anthropicApiKey || (upstreamKey.startsWith("sk-ant-") ? upstreamKey : null),
@@ -830,7 +832,9 @@ function openOpenrindShellPtySession(opts) {
         codexApiKey: codexApiKey || (!upstreamKey.startsWith("sk-ant-") && !upstreamKey.startsWith("sk-or-") ? upstreamKey : null),
         openaiApiKey: openaiApiKey || codexApiKey,
         haloopGatewayUrl: haloopGatewayUrl || process.env.HALOOP_GATEWAY_URL || null,
+        haloopCollectorUrl: haloopCollectorUrl || process.env.HALOOP_COLLECTOR_URL || process.env.W8_COLLECTOR_URL || null,
         w8AdminToken: w8AdminToken || process.env.ADMIN_TOKEN || process.env.W8_BYOH_ADMIN_TOKEN || null,
+        w8CollectorToken: w8CollectorToken || process.env.W8_COLLECTOR_TOKEN || null,
       };
       await openrindShell.ensureBrowserPod(sandboxName).catch(() => {});
       await openrindShell.ensureRuntimeScripts(sandboxName).catch(() => {});
@@ -1701,6 +1705,25 @@ function resolveOpenrindShellTracesCli() {
   return null;
 }
 
+async function resolveHaloopCollectorUrl(passedCollector = "") {
+  const storedCollector = await openrindCredentials.getCredential("haloopCollectorUrl").catch(() => null);
+  return String(
+    passedCollector ||
+    storedCollector ||
+    process.env.HALOOP_COLLECTOR_URL ||
+    process.env.W8_COLLECTOR_URL ||
+    "",
+  ).trim().replace(/\/+$/, "");
+}
+
+async function resolveW8CollectorToken() {
+  return (
+    (await openrindCredentials.getCredential("w8CollectorToken").catch(() => null)) ||
+    process.env.W8_COLLECTOR_TOKEN?.trim() ||
+    ""
+  );
+}
+
 /**
  * @param {string[]} args
  * @param {{ timeoutMs?: number, onProgress?: (progress: any) => void }} [options]
@@ -1713,10 +1736,8 @@ async function runOpenrindShellTraces(args, { timeoutMs = 300_000, onProgress } 
     );
   }
 
-  // Collector configuration follows the same precedence as the rest of the
-  // desktop: explicit env wins; otherwise derive the private collector from
-  // the stored Haloop gateway credential. The CLI errors clearly when nothing
-  // resolves, and scan/prep never need it.
+  // The collector is configured independently from the gateway. The CLI errors
+  // clearly when no explicit collector resolves; scan/prep never need it.
   /** @type {Record<string, string | undefined>} */
   const env = { ...process.env, ELECTRON_RUN_AS_NODE: "1" };
   const storedGateway =
@@ -1724,6 +1745,10 @@ async function runOpenrindShellTraces(args, { timeoutMs = 300_000, onProgress } 
     process.env.HALOOP_GATEWAY_URL?.trim();
   if (storedGateway && !env.HALOOP_COLLECTOR_URL && !env.OPENRIND_TRACES_COLLECTOR_URL) {
     env.HALOOP_GATEWAY_URL = storedGateway;
+  }
+  const storedCollector = await resolveHaloopCollectorUrl();
+  if (storedCollector && !env.OPENRIND_TRACES_COLLECTOR_URL) {
+    env.OPENRIND_TRACES_COLLECTOR_URL = storedCollector;
   }
   const storedAdminToken =
     (await openrindCredentials.getCredential("w8AdminToken").catch(() => null)) ||
@@ -3583,13 +3608,15 @@ async function handleDesktopInvoke(event, command, ...args) {
         let upstreamKey = "";
         try { upstreamKey = await openrindShell.requiredHaloopUpstreamApiKey(); } catch {}
         upstreamKey = (upstreamKey || process.env.ANTHROPIC_API_KEY || "").trim();
-        const [anthropicApiKey, openRouterApiKey, codexApiKey, openaiApiKey, haloopGatewayUrl, w8AdminToken] = await Promise.all([
+        const [anthropicApiKey, openRouterApiKey, codexApiKey, openaiApiKey, haloopGatewayUrl, haloopCollectorUrl, w8AdminToken, w8CollectorToken] = await Promise.all([
           openrindCredentials.getCredential("anthropicApiKey").catch(() => null),
           openrindCredentials.getCredential("openRouterApiKey").catch(() => null),
           openrindCredentials.getCredential("codexApiKey").catch(() => null),
           openrindCredentials.getCredential("openaiApiKey").catch(() => null),
           openrindCredentials.getCredential("haloopGatewayUrl").catch(() => null),
+          openrindCredentials.getCredential("haloopCollectorUrl").catch(() => null),
           openrindCredentials.getCredential("w8AdminToken").catch(() => null),
+          openrindCredentials.getCredential("w8CollectorToken").catch(() => null),
         ]);
         const keyBundle = {
           anthropicApiKey: anthropicApiKey || (upstreamKey.startsWith("sk-ant-") ? upstreamKey : null),
@@ -3597,7 +3624,9 @@ async function handleDesktopInvoke(event, command, ...args) {
           codexApiKey: codexApiKey || (!upstreamKey.startsWith("sk-ant-") && !upstreamKey.startsWith("sk-or-") ? upstreamKey : null),
           openaiApiKey: openaiApiKey || codexApiKey,
           haloopGatewayUrl: haloopGatewayUrl || process.env.HALOOP_GATEWAY_URL || null,
+          haloopCollectorUrl: haloopCollectorUrl || process.env.HALOOP_COLLECTOR_URL || process.env.W8_COLLECTOR_URL || null,
           w8AdminToken: w8AdminToken || process.env.ADMIN_TOKEN || process.env.W8_BYOH_ADMIN_TOKEN || null,
+          w8CollectorToken: w8CollectorToken || process.env.W8_COLLECTOR_TOKEN || null,
         };
         await openrindShell.ensureRuntimeScripts(sandboxName).catch(() => {});
         if (keyBundle.haloopGatewayUrl) {
@@ -3775,31 +3804,24 @@ async function handleDesktopInvoke(event, command, ...args) {
         openrindHaloopIntegrationMaintenance = false;
       }
     }
+    case "openrindGetHaloopCollectorUrl": {
+      return resolveHaloopCollectorUrl();
+    }
     case "openrindFetchCollector": {
       const endpointPath = String(args[0] || "/stats");
       const passedCollector = String(args[1] || "").trim();
-      const storedGateway = (await openrindCredentials.getCredential("haloopGatewayUrl").catch(() => null)) || process.env.HALOOP_GATEWAY_URL?.trim();
-      let defaultCollector = "";
-      if (passedCollector) {
-        defaultCollector = passedCollector.replace(/\/+$/, "");
-      } else if (storedGateway) {
-        try {
-          const u = new URL(storedGateway);
-          u.port = "8788";
-          u.pathname = "";
-          defaultCollector = u.origin;
-        } catch {}
-      }
-      const targetBase = (process.env.HALOOP_COLLECTOR_URL?.trim() || defaultCollector).replace(/\/+$/, "");
+      const targetBase = await resolveHaloopCollectorUrl(passedCollector);
       if (!targetBase) {
         throw new Error("Collector URL is not configured. Please enter your collector URL in Observability or Environment settings.");
       }
       const fullUrl = `${targetBase}${endpointPath.startsWith("/") ? "" : "/"}${endpointPath}`;
       const adminToken = (await openrindCredentials.getCredential("w8AdminToken").catch(() => null)) || process.env.ADMIN_TOKEN?.trim() || "";
+      const collectorToken = await resolveW8CollectorToken();
       try {
-        const headers = adminToken
-          ? { Authorization: `Bearer ${adminToken}`, "X-Admin-Token": adminToken }
-          : undefined;
+        const headers = {
+          ...(adminToken ? { Authorization: `Bearer ${adminToken}`, "X-Admin-Token": adminToken } : {}),
+          ...(collectorToken ? { "X-W8-Haloop-Collector-Token": collectorToken } : {}),
+        };
         const res = await fetch(fullUrl, { headers, signal: AbortSignal.timeout(60000) });
         if (!res.ok) throw new Error(`Collector ${endpointPath} returned HTTP ${res.status}`);
         return await res.json();
@@ -3929,26 +3951,18 @@ async function handleDesktopInvoke(event, command, ...args) {
         demonstrationRecorder = new DemonstrationRecorder({
           getMainWindow: () => mainWindow,
           postCollectorEvents: async (bundle) => {
-            const storedGateway = (await openrindCredentials.getCredential("haloopGatewayUrl").catch(() => null)) || process.env.HALOOP_GATEWAY_URL?.trim();
-            let defaultCollector = "";
-            if (storedGateway) {
-              try {
-                const u = new URL(storedGateway);
-                u.port = "8788";
-                u.pathname = "";
-                defaultCollector = u.origin;
-              } catch {}
-            }
-            const collectorBase = (process.env.HALOOP_COLLECTOR_URL?.trim() || defaultCollector).replace(/\/+$/, "");
+            const collectorBase = await resolveHaloopCollectorUrl();
             const targetSpansUrl = process.env.HALOOP_SPANS_URL?.trim() || (collectorBase ? `${collectorBase}/spans` : "");
             const targetEventsUrl = collectorBase ? `${collectorBase}/internal/capture/events` : "";
             if (!targetSpansUrl && !targetEventsUrl) {
               return;
             }
             const adminToken = (await openrindCredentials.getCredential("w8AdminToken").catch(() => null)) || process.env.ADMIN_TOKEN?.trim() || "";
-            const adminHeaders = adminToken
-              ? { Authorization: `Bearer ${adminToken}`, "X-Admin-Token": adminToken }
-              : {};
+            const collectorToken = await resolveW8CollectorToken();
+            const adminHeaders = {
+              ...(adminToken ? { Authorization: `Bearer ${adminToken}`, "X-Admin-Token": adminToken } : {}),
+              ...(collectorToken ? { "X-W8-Haloop-Collector-Token": collectorToken } : {}),
+            };
             // /internal/capture/* authenticates a registered producer token
             // (server-side W8_CAPTURE_PRODUCERS_JSON), not the admin token.
             const producerToken = (await openrindCredentials.getCredential("w8CaptureProducerToken").catch(() => null)) || process.env.HALOOP_CAPTURE_PRODUCER_TOKEN?.trim() || "";
@@ -4079,21 +4093,12 @@ async function handleDesktopInvoke(event, command, ...args) {
           },
         });
       }
-      const storedGateway = (await openrindCredentials.getCredential("haloopGatewayUrl").catch(() => null)) || process.env.HALOOP_GATEWAY_URL?.trim();
-      let defaultCollector = "";
-      if (storedGateway) {
-        try {
-          const u = new URL(storedGateway);
-          u.port = "8788";
-          u.pathname = "";
-          defaultCollector = u.origin;
-        } catch {}
-      }
+      const collectorUrl = await resolveHaloopCollectorUrl();
       const adminToken = (await openrindCredentials.getCredential("w8AdminToken").catch(() => null)) || process.env.ADMIN_TOKEN?.trim() || "";
 
       const result = await demonstrationRecorder.start({
         ...opts,
-        collectorUrl: defaultCollector,
+        collectorUrl,
         adminToken,
       });
       mainWindow?.webContents.send("demonstration-status-change", {

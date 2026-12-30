@@ -182,10 +182,10 @@ test("Desktop settings clean up legacy gateway and Haloop tabs", async () => {
     source("openrind-desktop/apps/desktop/electron/main.mjs"),
   ]);
 
+  assert.match(credentialsPanel, /required Haloop edge/);
+  assert.match(environmentView, /host-managed Haloop edge/);
   for (const settingsSource of [credentialsPanel, environmentView]) {
-    assert.match(settingsSource, /required Haloop edge/);
     assert.match(settingsSource, /neither this key nor a direct-provider route/);
-    assert.match(settingsSource, /always use the required Haloop edge/);
     assert.doesNotMatch(
       settingsSource,
       /Leave unset to talk to Anthropic directly|directly or via the OpenShell provider/i,
@@ -716,4 +716,29 @@ test("framed PTY output unconditionally filters scrollback erasure", async () =>
   assert.doesNotMatch(bridge, /if not self\.enabled:\s+return chunk/);
   assert.doesNotMatch(bridge, /write_all\(1, TERMINAL_RESET\)/);
   assert.doesNotMatch(bridge, /write_all\(1, TERMINAL_RESTORE\)/);
+});
+
+
+test("collector configuration is explicit and authenticated independently from the gateway", async () => {
+  const [main, facade, proxy, environment, sandbox] = await Promise.all([
+    source("openrind-desktop/apps/desktop/electron/main.mjs"),
+    source("openrind-desktop/apps/desktop/electron/openshell/openrind-shell.mjs"),
+    source("sandboxes/openeral/haloop-agent-proxy.mjs"),
+    source("openrind-desktop/apps/app/src/react-app/domains/settings/pages/environment-view.tsx"),
+    source("openrind-desktop/apps/desktop/electron/openshell/fuse-sandbox.mjs"),
+  ]);
+  assert.match(main, /case "openrindGetHaloopCollectorUrl"/);
+  assert.match(main, /getCredential\("haloopCollectorUrl"\)/);
+  assert.match(main, /getCredential\("w8CollectorToken"\)/);
+  assert.match(main, /"X-W8-Haloop-Collector-Token": collectorToken/);
+  assert.doesNotMatch(main, /u\.port = "8788"/);
+  assert.match(facade, /export HALOOP_COLLECTOR_URL=/);
+  assert.match(facade, /export W8_COLLECTOR_TOKEN=/);
+  assert.doesNotMatch(facade, /u\.port = "8788"/);
+  assert.match(proxy, /x-w8-haloop-config/);
+  assert.doesNotMatch(proxy, /u\.port = '8788'/);
+  assert.doesNotMatch(sandbox, /port \+ 1/);
+  assert.match(environment, /statusKey: "haloopCollectorUrl"/);
+  assert.match(environment, /statusKey: "w8CollectorToken"/);
+  assert.doesNotMatch(environment, /OPENRIND_GATEWAY_API_KEY/);
 });

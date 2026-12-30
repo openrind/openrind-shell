@@ -72,9 +72,8 @@ writes all run evidence directly as local JSON/JSONL files
 `<tasks-dir>/ctf-traces/<id>-YYYY-MM-DD-HH-MM-SS/`. Browser screenshots are
 stored in that run folder's `artifacts/` subfolder.
 
-**Automated Haloop upload:** when a collector URL and token are configured
-(`OPENRIND_CTF_COLLECTOR_URL` or `HALOOP_COLLECTOR_URL`, or derived from
-`HALOOP_GATEWAY_URL` / the stored Desktop Haloop gateway, plus
+**Automated Haloop upload:** when an explicit collector URL and token are configured
+(`OPENRIND_CTF_COLLECTOR_URL`, `HALOOP_COLLECTOR_URL`, or `W8_COLLECTOR_URL`, plus
 `W8_CAPTURE_PRODUCER_TOKEN`, `HALOOP_CAPTURE_TOKEN`, or the stored admin/producer
 token), the agent automatically uploads the finished run at the end of each run
 under the project name `<id>-YYYY-MM-DD-HH-MM-SS`:

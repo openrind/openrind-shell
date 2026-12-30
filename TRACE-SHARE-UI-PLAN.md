@@ -365,10 +365,10 @@ Every UI step maps to an `openrind-shell traces` subcommand (new, in
 | Delete | `openrind-shell traces delete <id> --yes --json` |
 
 Collector URL resolution (matches the existing Haloop collector logic in
-Electron main): `OPENRIND_TRACES_COLLECTOR_URL` → `HALOOP_COLLECTOR_URL` →
-derived from the stored `haloopGatewayUrl` credential with port 8788 →
-hard error naming the env var to set. Scan, prep, and redact never touch the
-network.
+Electron main): `OPENRIND_TRACES_COLLECTOR_URL` → stored `haloopCollectorUrl`
+credential → `HALOOP_COLLECTOR_URL` / `W8_COLLECTOR_URL` → hard error naming the
+setting to configure. Gateway URLs are independent and are never rewritten into
+collector URLs. Scan, prep, and redact never touch the network.
 
 Desktop bridge: new IPC channels next to `demonstrationStart` in
 `apps/desktop/electron/main.mjs`, dispatched by spawning the built traces CLI

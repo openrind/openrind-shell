@@ -32,6 +32,7 @@ on:
     branches:
       - nemo
       - browser-pods
+      - feat/opsd-inte
 
     paths:
       - openrind-desktop/apps/app/**

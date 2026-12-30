@@ -78,6 +78,7 @@ export interface WorkspaceDiff {
 export interface WorkspaceCaptureConfig {
   collectorUrl: string;
   token: string;
+  collectorToken: string;
   project: string;
   enabled: boolean;
 }
@@ -364,25 +365,11 @@ export function diffWorkspaces(start: WorkspaceSnapshot, end: WorkspaceSnapshot)
 
 /** Collector config for workspace evidence (same env conventions as the proxy). */
 export function resolveWorkspaceCaptureConfig(env: NodeJS.ProcessEnv = process.env): WorkspaceCaptureConfig {
-  let collectorUrl = (env.HALOOP_COLLECTOR_URL || env.W8_COLLECTOR_URL || '').trim().replace(/\/+$/, '');
-  if (!collectorUrl) {
-    const gateway = (env.HALOOP_GATEWAY_URL || env.W8_GATEWAY_URL || env.HALOOP_UPSTREAM_URL || '').trim();
-    if (gateway) {
-      try {
-        const u = new URL(gateway);
-        u.port = '8788';
-        u.pathname = '';
-        u.search = '';
-        u.hash = '';
-        collectorUrl = u.origin;
-      } catch {
-        // malformed gateway URL: leave collectorUrl empty
-      }
-    }
-  }
+  const collectorUrl = (env.HALOOP_COLLECTOR_URL || env.W8_COLLECTOR_URL || '').trim().replace(/\/+$/, '');
   const token = (env.W8_CAPTURE_PRODUCER_TOKEN || env.HALOOP_CAPTURE_TOKEN || env.ADMIN_TOKEN || '').trim();
+  const collectorToken = (env.W8_COLLECTOR_TOKEN || '').trim();
   const project = (env.OPENRIND_CAPTURE_PROJECT || 'openrind-shell').trim();
-  return { collectorUrl, token, project, enabled: Boolean(collectorUrl && token) };
+  return { collectorUrl, token, collectorToken, project, enabled: Boolean(collectorUrl && token) };
 }
 
 /**
@@ -392,6 +379,7 @@ export function resolveWorkspaceCaptureConfig(env: NodeJS.ProcessEnv = process.e
 export async function emitWorkspacePatch(options: {
   collectorUrl: string;
   token: string;
+  collectorToken?: string;
   project: string;
   sessionId: string;
   diff: WorkspaceDiff;
@@ -405,7 +393,11 @@ export async function emitWorkspacePatch(options: {
 
   const upload = await fetcher(`${options.collectorUrl}/artifacts`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${options.token}` },
+    headers: {
+      'content-type': 'application/json',
+      authorization: `Bearer ${options.token}`,
+      ...(options.collectorToken ? { 'X-W8-Haloop-Collector-Token': options.collectorToken } : {}),
+    },
     body: JSON.stringify({
       artifact_id: artifactId,
       sha256,
@@ -443,7 +435,11 @@ export async function emitWorkspacePatch(options: {
     };
     const res = await fetcher(`${options.collectorUrl}/internal/capture/events`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${options.token}` },
+      headers: {
+      'content-type': 'application/json',
+      authorization: `Bearer ${options.token}`,
+      ...(options.collectorToken ? { 'X-W8-Haloop-Collector-Token': options.collectorToken } : {}),
+    },
       body: JSON.stringify(event),
       signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
     });
