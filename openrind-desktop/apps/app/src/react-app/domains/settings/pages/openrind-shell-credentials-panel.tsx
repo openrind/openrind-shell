@@ -1,9 +1,8 @@
 /** @jsxImportSource react */
 
 /**
- * Openrind Shell host credentials — DATABASE_URL, ANTHROPIC_API_KEY and the
- * optional OPENRIND_GATEWAY_API_KEY — surfaced on the Environment settings page
- * so every key the app needs lives in one place.
+ * Openrind Shell host credentials surfaced on the Environment settings page
+ * so every key the sandbox and its required Haloop edge need lives in one place.
  *
  * Storage is deliberately NOT the workspace environment store: these values
  * are encrypted at rest via the OS keyring (Electron safeStorage), decrypted
@@ -193,30 +192,6 @@ export function OpenrindShellCredentialsPanel(props: OpenrindShellCredentialsPan
         busy={props.actionBusy}
         onSet={(v) => props.onSetCredential("anthropicApiKey", v)}
         onClear={() => props.onClearCredential("anthropicApiKey")}
-      />
-      <CredentialRow
-        label="OPENRIND_GATEWAY_API_KEY"
-        description="Openrind account and billing credential. It is not an inference route; Claude and OpenClaw always use the required Haloop edge."
-        placeholder="sk-st-..."
-        statusKey="openrindGatewayApiKey"
-        status={props.credentialStatus}
-        busy={props.actionBusy}
-        onSet={(v) => props.onSetCredential("openrindGatewayApiKey", v)}
-        onClear={() => props.onClearCredential("openrindGatewayApiKey")}
-        configureLabel="Already have a key"
-        verticalActions={true}
-        extra={
-          props.credentialStatus?.openrindGatewayApiKey === "unset" ? (
-            <Button
-              variant="outline"
-              className="h-7 rounded-full px-3 text-xs border-blue-7/50 bg-blue-3/10 text-blue-12 hover:bg-blue-3/30"
-              onClick={() => window.open("https://app.openrind.com/sign-in?intent=shell", "_blank")}
-              disabled={props.actionBusy}
-            >
-              Sign Up
-            </Button>
-          ) : null
-        }
       />
       <CredentialRow
         label="ELEVENLABS_API_KEY"

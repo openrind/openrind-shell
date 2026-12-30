@@ -65,6 +65,15 @@ test("setCredential: rejects empty values", async () => {
   );
 });
 
+test("setCredential: validates Haloop service URLs", async () => {
+  await assert.rejects(
+    () => creds.setCredential("haloopCollectorUrl", "ftp://collector.example.com"),
+    /HTTP\(S\) base URL/,
+  );
+  await creds.setCredential("haloopCollectorUrl", "https://collector.example.com/");
+  assert.equal(await creds.getCredential("haloopCollectorUrl"), "https://collector.example.com");
+});
+
 test("setCredential: writes plain file in test mode", async () => {
   await creds.setCredential("databaseUrl", "postgresql://test/db");
   const written = readFileSync(join(testDir, "databaseUrl"), "utf8");
@@ -82,9 +91,13 @@ test("setCredential: each key writes to its own file", async () => {
   await creds.setCredential("databaseUrl", "DB");
   await creds.setCredential("anthropicApiKey", "AK");
   await creds.setCredential("openrindGatewayApiKey", "SK");
+  await creds.setCredential("haloopCollectorUrl", "https://collector.example.com");
+  await creds.setCredential("w8CollectorToken", "collector-secret");
   assert.equal(readFileSync(join(testDir, "databaseUrl"), "utf8"), "DB");
   assert.equal(readFileSync(join(testDir, "anthropicApiKey"), "utf8"), "AK");
   assert.equal(readFileSync(join(testDir, "openrindGatewayApiKey"), "utf8"), "SK");
+  assert.equal(readFileSync(join(testDir, "haloopCollectorUrl"), "utf8"), "https://collector.example.com");
+  assert.equal(readFileSync(join(testDir, "w8CollectorToken"), "utf8"), "collector-secret");
 });
 
 // ── getCredential ──────────────────────────────────────────────────────
@@ -137,6 +150,8 @@ test("getCredentialStatus: all unset on a fresh dir", async () => {
   assert.equal(status.databaseUrl, "unset");
   assert.equal(status.anthropicApiKey, "unset");
   assert.equal(status.openrindGatewayApiKey, "unset");
+  assert.equal(status.haloopCollectorUrl, "unset");
+  assert.equal(status.w8CollectorToken, "unset");
 });
 
 test("getCredentialStatus: reflects mixed state", async () => {

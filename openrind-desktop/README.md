@@ -76,7 +76,7 @@ Openrind Desktop is designed to be:
 
 ## Observability & Analytics Dashboard
 
-Access the real-time telemetry and performance dashboard under **Settings -> Observability**:
+Access the real-time telemetry and performance dashboard under **Settings -> Observability**. Configure `HALOOP_COLLECTOR_URL` and, when required, `W8_COLLECTOR_TOKEN` under **Settings -> Environment**. The collector URL is independent of `HALOOP_GATEWAY_URL`, so both same-host HTTP deployments and hosted services with separate HTTPS hostnames are supported.
 - **Project Discovery:** Bounded in-app searchable dropdown to switch between projects (`cld3`, `cdx2`, `opnclw2`, `opnhnds2`, `test-capture-10`, etc.).
 - **Response Latency Progression (`ms`):** Turn-by-turn model execution latency graph with average latency badge.
 - **Context Token Progression:** Stacked area chart showing prompt context accumulation alongside completion token output.

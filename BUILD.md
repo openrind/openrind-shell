@@ -860,7 +860,9 @@ node --check sandboxes/openeral/install-claude-capture-hook.mjs
 | Variable | Read by | Default | Purpose |
 |---|---|---|---|
 | `HALOOP_CAPTURE_PRODUCER_TOKEN` | `apps/desktop/electron/main.mjs` (VLA evidence bridge) | unset; evidence events are skipped with a warning | Producer bearer token for `/internal/capture/events`. The `w8CaptureProducerToken` credential (Settings → Environment) is the preferred source. |
-| `OPENRIND_CTF_COLLECTOR_URL` | `ctf-evidence.mjs`, `ctf-runtime/src/agent.mjs` | unset; falls back to `HALOOP_COLLECTOR_URL` / `W8_COLLECTOR_URL`, then derived from `HALOOP_GATEWAY_URL` (port 8788) | Collector base URL for CTF run evidence. |
+| `HALOOP_COLLECTOR_URL` / `W8_COLLECTOR_URL` | Desktop, sandbox proxy, Share Traces, CTF, workspace evidence | unset; stored `haloopCollectorUrl` credential is preferred in Desktop | Explicit collector base URL. Gateway URLs are independent and never receive port substitution. Supports same-host HTTP and separate HTTPS service hostnames. |
+| `W8_COLLECTOR_TOKEN` | Observability, Record Task spans/artifacts, CTF and workspace evidence | unset; stored `w8CollectorToken` credential is preferred | Collector API token sent as `X-W8-Haloop-Collector-Token`. |
+| `OPENRIND_CTF_COLLECTOR_URL` | `ctf-evidence.mjs`, `ctf-runtime/src/agent.mjs` | unset; falls back to `HALOOP_COLLECTOR_URL` / `W8_COLLECTOR_URL` | Collector base URL for CTF run evidence. |
 | `W8_CAPTURE_PRODUCER_TOKEN` | `ctf-evidence.mjs`, `ctf-runtime/src/agent.mjs`, `haloop-agent-proxy.mjs`, `openeral-js/src/workspace-manifest.ts` | unset; falls back to `HALOOP_CAPTURE_TOKEN`, then `ADMIN_TOKEN` | Producer bearer token for the evidence API. |
 | `HALOOP_CAPTURE_TOKEN` | same as `W8_CAPTURE_PRODUCER_TOKEN` | unset | Fallback producer token. |
 | `OPENRIND_CTF_PROJECT` / `OPENRIND_CAPTURE_PROJECT` | `ctf-evidence.mjs`, `ctf-runtime/src/agent.mjs`, `workspace-manifest.ts` | `openrind-ctf` (CTF) / `openrind-shell` (workspace) | Evidence project name. |

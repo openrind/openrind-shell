@@ -493,3 +493,48 @@ test('non-streaming response with both text and reasoning preserves thinking blo
     await upstream.close();
   }
 });
+
+
+test('model capture uses the explicit collector URL and preserves project metadata', async () => {
+  const previousCollector = process.env.HALOOP_COLLECTOR_URL;
+  process.env.HALOOP_COLLECTOR_URL = 'https://collector-production.example.com';
+  let upstreamRequest = null;
+  const upstream = await startMockUpstream((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      upstreamRequest = { url: req.url, headers: req.headers };
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        id: 'chatcmpl-capture-config',
+        model: 'upstream-model',
+        choices: [{ index: 0, message: { role: 'assistant', content: 'done' }, finish_reason: 'stop' }],
+      }));
+    });
+  });
+  const proxy = await startProxy({
+    targetBase: upstream.url,
+    isOpenRouterKey: true,
+    openRouterKey: 'sk-or-test-key',
+  });
+
+  try {
+    const res = await postJson(proxy.url, '/v1/messages', {
+      model: 'test-model',
+      messages: [{ role: 'user', content: 'test capture routing' }],
+    });
+    assert.equal(res.statusCode, 200);
+    assert.equal(upstreamRequest.url, '/v1/chat/completions');
+    const capture = JSON.parse(upstreamRequest.headers['x-w8-haloop-config']);
+    assert.equal(capture.input_guardrails[0]['halo.mark'].collectorURL, 'https://collector-production.example.com');
+    assert.equal(capture.output_guardrails[0]['halo.export'].collectorURL, 'https://collector-production.example.com');
+    const metadata = JSON.parse(upstreamRequest.headers['x-w8-haloop-metadata']);
+    assert.ok(metadata.project);
+    assert.ok(metadata.session_id);
+    assert.ok(metadata.request_id);
+  } finally {
+    if (previousCollector === undefined) delete process.env.HALOOP_COLLECTOR_URL;
+    else process.env.HALOOP_COLLECTOR_URL = previousCollector;
+    await proxy.close();
+    await upstream.close();
+  }
+});

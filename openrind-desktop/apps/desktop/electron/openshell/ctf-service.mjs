@@ -57,9 +57,18 @@ async function resolveHaloopAdminConnection() {
     process.env.ADMIN_TOKEN ||
     ""
   ).trim();
+  let collectorUrl = (
+    process.env.OPENRIND_CTF_COLLECTOR_URL ||
+    process.env.HALOOP_COLLECTOR_URL ||
+    process.env.W8_COLLECTOR_URL ||
+    ""
+  ).trim();
+  let collectorToken = process.env.W8_COLLECTOR_TOKEN?.trim() || "";
   try { gatewayUrl = (await getCredential("haloopGatewayUrl")) || gatewayUrl; } catch {}
+  try { collectorUrl = (await getCredential("haloopCollectorUrl")) || collectorUrl; } catch {}
   try { adminToken = (await getCredential("w8AdminToken")) || adminToken; } catch {}
-  const capture = resolveCtfCaptureConfig(process.env, { gatewayUrl, adminToken });
+  try { collectorToken = (await getCredential("w8CollectorToken")) || collectorToken; } catch {}
+  const capture = resolveCtfCaptureConfig(process.env, { collectorUrl, adminToken, collectorToken });
   return { collectorUrl: capture.collectorUrl, adminToken };
 }
 
@@ -249,13 +258,17 @@ async function resolveCtfCaptureConfigWithCredentials(runName = null) {
   let config = resolveCtfCaptureConfig(process.env, { project: runName || undefined });
   if (config.enabled) return config;
   let gatewayUrl = "";
+  let collectorUrl = "";
   let adminToken = "";
+  let collectorToken = "";
   let producerToken = "";
   try { gatewayUrl = (await getCredential("haloopGatewayUrl")) || ""; } catch {}
+  try { collectorUrl = (await getCredential("haloopCollectorUrl")) || ""; } catch {}
   try { adminToken = (await getCredential("w8AdminToken")) || ""; } catch {}
+  try { collectorToken = (await getCredential("w8CollectorToken")) || ""; } catch {}
   try { producerToken = (await getCredential("w8CaptureProducerToken")) || ""; } catch {}
-  if (!gatewayUrl && !adminToken && !producerToken) return config;
-  config = resolveCtfCaptureConfig(process.env, { gatewayUrl, adminToken, producerToken, project: runName || undefined });
+  if (!gatewayUrl && !collectorUrl && !adminToken && !collectorToken && !producerToken) return config;
+  config = resolveCtfCaptureConfig(process.env, { collectorUrl, adminToken, collectorToken, producerToken, project: runName || undefined });
   return config;
 }
 

@@ -189,35 +189,15 @@ function resolveProjectName() {
   return raw.replace(/^or-/, '') || 'default';
 }
 
-function resolveCollectorUrl(gwUrl) {
+function resolveCollectorUrl() {
   const runtimeEnv = readRuntimeEnv();
-  const explicit = (
+  return (
     process.env.HALOOP_COLLECTOR_URL ||
     process.env.W8_COLLECTOR_URL ||
     runtimeEnv.HALOOP_COLLECTOR_URL ||
     runtimeEnv.W8_COLLECTOR_URL ||
     ''
-  ).trim();
-  if (explicit) return explicit;
-
-  const gw = (
-    gwUrl ||
-    runtimeEnv.HALOOP_GATEWAY_URL ||
-    runtimeEnv.W8_GATEWAY_URL ||
-    runtimeEnv.HALOOP_UPSTREAM_URL ||
-    process.env.HALOOP_UPSTREAM_URL ||
-    process.env.HALOOP_GATEWAY_URL ||
-    ''
-  ).trim();
-  if (gw) {
-    try {
-      const u = new URL(gw);
-      u.port = '8788';
-      u.pathname = '';
-      return u.origin;
-    } catch {}
-  }
-  return '';
+  ).trim().replace(/\/+$/, '');
 }
 
 function readRuntimeEnv() {
@@ -247,8 +227,8 @@ function readRuntimeEnv() {
 // the Haloop collector evidence API. Best-effort: failures are logged to the
 // proxy log and never crash the proxy.
 //
-// Configuration: collector URL via HALOOP_COLLECTOR_URL / W8_COLLECTOR_URL or
-// derived from the gateway URL (port 8788); producer token via
+// Configuration: collector URL via HALOOP_COLLECTOR_URL / W8_COLLECTOR_URL;
+// producer token via
 // W8_CAPTURE_PRODUCER_TOKEN / HALOOP_CAPTURE_TOKEN / ADMIN_TOKEN (process env
 // or the runtime env files). Environment identity arrives via
 // OPENRIND_IMAGE_DIGEST and OPENRIND_WORKSPACE_HASH (set by the launcher and
@@ -332,7 +312,7 @@ export function createHaloopAgentProxy(options = {}) {
 
   function captureConfig() {
     const runtimeEnv = readRuntimeEnv();
-    const collectorUrl = resolveCollectorUrl('');
+    const collectorUrl = resolveCollectorUrl();
     const token = resolveProducerToken(runtimeEnv);
     return { collectorUrl, token, project: resolveProjectName(), enabled: Boolean(collectorUrl && token) };
   }
@@ -782,7 +762,7 @@ export function createHaloopAgentProxy(options = {}) {
         const openAiPayload = JSON.stringify(payloadObj);
 
         const projectName = resolveProjectName();
-        const collectorUrl = resolveCollectorUrl(currentGateway);
+        const collectorUrl = resolveCollectorUrl();
         const sessionContext = process.env.OPENRIND_HALOOP_SESSION_CONTEXT || req.headers['x-openrind-haloop-session'] || '';
         const outboundRequestId = `req_${randomBytes(8).toString('hex')}`;
         recordRequestId(outboundRequestId);
@@ -1082,7 +1062,7 @@ export function createHaloopAgentProxy(options = {}) {
         const openAiPayload = JSON.stringify(payloadObj);
 
         const projectName = resolveProjectName();
-        const collectorUrl = resolveCollectorUrl(currentGateway);
+        const collectorUrl = resolveCollectorUrl();
         const sessionContext = process.env.OPENRIND_HALOOP_SESSION_CONTEXT || req.headers['x-openrind-haloop-session'] || '';
         const outboundRequestId = `req_${randomBytes(8).toString('hex')}`;
         recordRequestId(outboundRequestId);
@@ -1544,7 +1524,7 @@ export function createHaloopAgentProxy(options = {}) {
       // Default passthrough for other routes or if using native anthropic key
       const passthroughRoute = resolveProviderAndAuth(req.url?.includes('chat/completions') ? 'chat_completions' : (isMessages ? 'messages' : 'chat_completions'));
       const projectName = resolveProjectName();
-      const collectorUrl = resolveCollectorUrl(currentGateway);
+      const collectorUrl = resolveCollectorUrl();
       const sessionContext = process.env.OPENRIND_HALOOP_SESSION_CONTEXT || req.headers['x-openrind-haloop-session'] || '';
       const outboundRequestId = `req_${randomBytes(8).toString('hex')}`;
       recordRequestId(outboundRequestId);

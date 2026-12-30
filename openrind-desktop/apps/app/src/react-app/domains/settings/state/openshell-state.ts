@@ -55,7 +55,9 @@ export type OpenrindShellCredentialKey =
   | "openrindGatewayApiKey"
   | "elevenLabsApiKey"
   | "haloopGatewayUrl"
+  | "haloopCollectorUrl"
   | "w8AdminToken"
+  | "w8CollectorToken"
   | "w8CaptureProducerToken";
 
 export type OpenrindShellCredentialStatus = {
@@ -67,7 +69,9 @@ export type OpenrindShellCredentialStatus = {
   openrindGatewayApiKey: "set" | "unset";
   elevenLabsApiKey: "set" | "unset";
   haloopGatewayUrl?: "set" | "unset";
+  haloopCollectorUrl?: "set" | "unset";
   w8AdminToken?: "set" | "unset";
+  w8CollectorToken?: "set" | "unset";
   w8CaptureProducerToken?: "set" | "unset";
   encryptionAvailable: boolean;
   databaseUrl_masked?: string;
@@ -86,8 +90,12 @@ export type OpenrindShellCredentialStatus = {
   elevenLabsApiKey_updatedAt?: number;
   haloopGatewayUrl_masked?: string;
   haloopGatewayUrl_updatedAt?: number;
+  haloopCollectorUrl_masked?: string;
+  haloopCollectorUrl_updatedAt?: number;
   w8AdminToken_masked?: string;
   w8AdminToken_updatedAt?: number;
+  w8CollectorToken_masked?: string;
+  w8CollectorToken_updatedAt?: number;
   w8CaptureProducerToken_masked?: string;
   w8CaptureProducerToken_updatedAt?: number;
 };
@@ -657,6 +665,10 @@ export function useOpenShellState(
             localStorage.setItem("openrind_gateway_name", "Individual User");
           }
         }
+        if (key === "haloopCollectorUrl" && typeof window !== "undefined") {
+          localStorage.setItem("openrind_haloop_collector_url", value.trim().replace(/\/+$/, ""));
+          window.dispatchEvent(new Event("openrind-haloop-collector-config-changed"));
+        }
         if (isMountedRef.current) setCredentialStatus(status);
         await refreshHaloopStatus();
         if (key === "openrindGatewayApiKey") {
@@ -686,6 +698,10 @@ export function useOpenShellState(
             localStorage.removeItem("openrind_gateway_email");
             localStorage.removeItem("openrind_gateway_name");
           }
+        }
+        if (key === "haloopCollectorUrl" && typeof window !== "undefined") {
+          localStorage.removeItem("openrind_haloop_collector_url");
+          window.dispatchEvent(new Event("openrind-haloop-collector-config-changed"));
         }
         if (isMountedRef.current) setCredentialStatus(status);
         await refreshHaloopStatus();

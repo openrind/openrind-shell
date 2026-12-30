@@ -91,12 +91,28 @@ const PREDEFINED_CREDENTIALS: PredefinedCredentialDef[] = [
     placeholder: "http://<gateway-host>:8787",
   },
   {
+    statusKey: "haloopCollectorUrl",
+    envVarName: "HALOOP_COLLECTOR_URL",
+    label: "HALOOP_COLLECTOR_URL / W8_COLLECTOR_URL",
+    description:
+      "Collector URL for traces, metrics, artifacts, and evidence. Enter the full collector URL; Desktop does not derive it from the gateway or change its port.",
+    placeholder: "https://collector.example.com or http://<collector-host>:8788",
+  },
+  {
     statusKey: "w8AdminToken",
     envVarName: "ADMIN_TOKEN",
     label: "ADMIN_TOKEN / W8_ADMIN_TOKEN",
     description:
-      "Admin authorization token for w8-haloop collector, BYOH rollouts, and secure project operations.",
+      "Admin authorization token for w8-haloop BYOH rollouts, trace publishing, and secure project operations.",
     placeholder: "admin-token-...",
+  },
+  {
+    statusKey: "w8CollectorToken",
+    envVarName: "W8_COLLECTOR_TOKEN",
+    label: "W8_COLLECTOR_TOKEN",
+    description:
+      "Collector access token sent as X-W8-Haloop-Collector-Token for Observability and direct collector reads. Required when the collector enables collector-token authentication.",
+    placeholder: "collector-token-...",
   },
   {
     statusKey: "w8CaptureProducerToken",
@@ -105,14 +121,6 @@ const PREDEFINED_CREDENTIALS: PredefinedCredentialDef[] = [
     description:
       "Producer bearer token for the w8-haloop capture evidence API (/internal/capture/events). Must match a registered producer in W8_CAPTURE_PRODUCERS_JSON on the collector. Used for task demonstration evidence; separate from the admin token.",
     placeholder: "producer-token-...",
-  },
-  {
-    statusKey: "openrindGatewayApiKey",
-    envVarName: "OPENRIND_GATEWAY_API_KEY",
-    label: "OPENRIND_GATEWAY_API_KEY",
-    description:
-      "Openrind account and billing credential. It is not an inference route; Claude and OpenClaw always use the required Haloop edge.",
-    placeholder: "sk-st-...",
   },
   {
     statusKey: "elevenLabsApiKey",
@@ -352,6 +360,8 @@ export function EnvironmentView(props: EnvironmentViewProps) {
       targetStatusKey = "openaiApiKey";
     } else if (upperKey === "W8_GATEWAY_URL" || upperKey === "GATEWAY_URL" || upperKey === "HALOOP_GATEWAY_URL") {
       targetStatusKey = "haloopGatewayUrl";
+    } else if (upperKey === "W8_COLLECTOR_URL" || upperKey === "COLLECTOR_URL" || upperKey === "HALOOP_COLLECTOR_URL") {
+      targetStatusKey = "haloopCollectorUrl";
     } else if (upperKey === "W8_ADMIN_TOKEN" || upperKey === "W8_BYOH_ADMIN_TOKEN" || upperKey === "ADMIN_TOKEN") {
       targetStatusKey = "w8AdminToken";
     } else {

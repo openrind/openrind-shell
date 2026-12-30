@@ -41,7 +41,7 @@ async function getSafeStorage() {
   return safeStorage;
 }
 
-/** @typedef {"databaseUrl" | "anthropicApiKey" | "openRouterApiKey" | "codexApiKey" | "openaiApiKey" | "openrindGatewayApiKey" | "elevenLabsApiKey" | "haloopGatewayUrl" | "w8AdminToken" | "w8CaptureProducerToken"} CredentialKey */
+/** @typedef {"databaseUrl" | "anthropicApiKey" | "openRouterApiKey" | "codexApiKey" | "openaiApiKey" | "openrindGatewayApiKey" | "elevenLabsApiKey" | "haloopGatewayUrl" | "haloopCollectorUrl" | "w8AdminToken" | "w8CollectorToken" | "w8CaptureProducerToken"} CredentialKey */
 
 const CREDENTIAL_KEYS = /** @type {const} */ ([
   "databaseUrl",
@@ -53,9 +53,11 @@ const CREDENTIAL_KEYS = /** @type {const} */ ([
   // ElevenLabs Scribe API key — optional, used for voice dictation
   // in the composer and sandbox terminal.
   "elevenLabsApiKey",
-  // Haloop Gateway Edge URL and Admin Token overrides
+  // Haloop gateway/collector endpoints and their separate authorization tokens
   "haloopGatewayUrl",
+  "haloopCollectorUrl",
   "w8AdminToken",
+  "w8CollectorToken",
   // Producer bearer token for the w8-haloop capture evidence API
   // (/internal/capture/events). Separate from the admin token.
   "w8CaptureProducerToken",
@@ -131,6 +133,17 @@ export async function setCredential(key, value) {
     if ((plaintext.startsWith("'") && plaintext.endsWith("'")) ||
         (plaintext.startsWith('"') && plaintext.endsWith('"'))) {
       plaintext = plaintext.slice(1, -1).trim();
+    }
+  }
+  if (key === "haloopGatewayUrl" || key === "haloopCollectorUrl") {
+    try {
+      const url = new URL(plaintext);
+      if (!/^https?:$/.test(url.protocol) || url.username || url.password || url.search || url.hash) {
+        throw new Error("unsupported URL");
+      }
+      plaintext = plaintext.replace(/\/+$/, "");
+    } catch {
+      throw new Error(`${key} must be an HTTP(S) base URL without credentials, query parameters, or fragments.`);
     }
   }
   if (!plaintext) {

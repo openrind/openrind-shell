@@ -4,9 +4,9 @@
  * The collector endpoint is resolved from configuration, never hardcoded:
  *   OPENRIND_TRACES_COLLECTOR_URL  -> used verbatim
  *   HALOOP_COLLECTOR_URL           -> used verbatim
- *   HALOOP_GATEWAY_URL             -> same host with port 8788 (the private
- *                                     Haloop collector convention)
- * When none resolve, upload and delete fail with a configuration error that
+ *   W8_COLLECTOR_URL               -> used verbatim
+ * Gateway URLs are never converted into collector URLs. When none resolve,
+ * upload and delete fail with a configuration error that
  * names the variable to set. Scan and prep never touch this module.
  *
  * Contract with the collector:
@@ -22,27 +22,20 @@ import type { TraceOutcome, TraceUploadProgress, TraceUploadResult } from './typ
 
 export interface CollectorResolution {
   baseUrl: string | null;
-  source: 'OPENRIND_TRACES_COLLECTOR_URL' | 'HALOOP_COLLECTOR_URL' | 'HALOOP_GATEWAY_URL' | null;
+  source: 'OPENRIND_TRACES_COLLECTOR_URL' | 'HALOOP_COLLECTOR_URL' | 'W8_COLLECTOR_URL' | null;
 }
 
 export function resolveCollector(env: NodeJS.ProcessEnv = process.env): CollectorResolution {
-  const explicit = env.OPENRIND_TRACES_COLLECTOR_URL?.trim() || env.HALOOP_COLLECTOR_URL?.trim();
+  const explicit = env.OPENRIND_TRACES_COLLECTOR_URL?.trim() ||
+    env.HALOOP_COLLECTOR_URL?.trim() ||
+    env.W8_COLLECTOR_URL?.trim();
   if (explicit) {
     const source = env.OPENRIND_TRACES_COLLECTOR_URL?.trim()
       ? ('OPENRIND_TRACES_COLLECTOR_URL' as const)
-      : ('HALOOP_COLLECTOR_URL' as const);
+      : env.HALOOP_COLLECTOR_URL?.trim()
+        ? ('HALOOP_COLLECTOR_URL' as const)
+        : ('W8_COLLECTOR_URL' as const);
     return { baseUrl: explicit.replace(/\/+$/, ''), source };
-  }
-  const gateway = env.HALOOP_GATEWAY_URL?.trim();
-  if (gateway) {
-    try {
-      const url = new URL(gateway);
-      url.port = '8788';
-      url.pathname = '';
-      return { baseUrl: url.origin, source: 'HALOOP_GATEWAY_URL' };
-    } catch {
-      // Fall through to unconfigured.
-    }
   }
   return { baseUrl: null, source: null };
 }
@@ -51,7 +44,7 @@ export function requireCollector(env: NodeJS.ProcessEnv = process.env): string {
   const resolution = resolveCollector(env);
   if (!resolution.baseUrl) {
     throw new Error(
-      'Collector URL is not configured. Set OPENRIND_TRACES_COLLECTOR_URL (or HALOOP_COLLECTOR_URL) to publish traces.',
+      'Collector URL is not configured. Set OPENRIND_TRACES_COLLECTOR_URL, HALOOP_COLLECTOR_URL, or W8_COLLECTOR_URL to publish traces.',
     );
   }
   return resolution.baseUrl;
